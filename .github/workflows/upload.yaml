@@ -20,15 +20,24 @@ jobs:
         uses: google-github-actions/auth@v3
         with:
           project_id: data-manage-project
-          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
-          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+          workload_identity_provider: 'projects/623642725558/locations/global/workloadIdentityPools/github-pool/providers/github-provider'
+          service_account: 'storage-uploader@data-manage-project.iam.gserviceaccount.com'
+          create_credentials_file: true
+          export_environment_variables: true
 
       - name: Setup Google Cloud CLI
         uses: google-github-actions/setup-gcloud@v2
 
+      - name: Verify authentication
+        run: |
+          gcloud auth list
+          gcloud config list
+          gcloud auth print-access-token > /dev/null
+          echo "Authentication successful"
+
       - name: Generate binary file
         run: |
-          dd if=/dev/urandom of=generated.bin bs=1M count=1
+          dd if=/dev/urandom of=generated.bin bs=1M count=1 status=progress
           ls -lh generated.bin
           sha256sum generated.bin
 
@@ -36,10 +45,14 @@ jobs:
         run: |
           gcloud storage cp generated.bin \
             gs://shuoshuo/recordings/generated.bin \
-            --if-generation-match=0 \
-            --content-type=application/octet-stream
+            --content-type=application/octet-stream \
+            --if-generation-match=0
 
-      - name: Verify upload
+      - name: Verify uploaded object
         run: |
           gcloud storage objects describe \
             gs://shuoshuo/recordings/generated.bin
+
+      - name: Print public URL
+        run: |
+          echo "https://storage.googleapis.com/shuoshuo/recordings/generated.bin"
