@@ -1,0 +1,118 @@
+name: Random Data Generation Benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      runners:
+        description: Number of concurrent runners
+        required: true
+        default: '10'
+        type: number
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+
+    steps:
+      - id: matrix
+        env:
+          N: ${{ inputs.runners }}
+        run: |
+          python3 -c 'import json,os; n=int(os.environ["N"]); assert 1<=n<=256; print("matrix="+json.dumps(list(range(1,n+1))))' >> "$GITHUB_OUTPUT"
+
+  benchmark:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    strategy:
+      fail-fast: false
+      matrix:
+        n: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+
+    steps:
+      - name: Generate 5GB random data
+        run: |
+          python3 <<'PY'
+          import time, subprocess, json
+
+          size = 5_000_000_000
+          start = time.time()
+          timer = time.monotonic()
+
+          subprocess.run(
+              ["head", "-c", str(size), "/dev/urandom"],
+              stdout=subprocess.DEVNULL,
+              check=True
+          )
+
+          elapsed = time.monotonic() - timer
+          end = time.time()
+
+          result = {
+              "bytes": size,
+              "seconds": elapsed,
+              "start": start,
+              "end": end,
+              "MBps": size / elapsed / 1e6
+          }
+
+          with open("result.json", "w") as f:
+              json.dump(result, f)
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: result-${{ matrix.n }}
+          path: result.json
+          retention-days: 1
+
+  aggregate:
+    needs: benchmark
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: result-*
+          path: results
+
+      - name: Aggregate generation metrics
+        run: |
+          python3 <<'PY'
+          import json, glob, statistics, os
+
+          results = [
+              json.load(open(f))
+              for f in glob.glob("results/*/result.json")
+          ]
+
+          total = sum(r["bytes"] for r in results)
+          rates = [r["MBps"] for r in results]
+          times = [r["seconds"] for r in results]
+          span = max(r["end"] for r in results) - min(r["start"] for r in results)
+
+          report = f"""## Random Generation Benchmark
+
+          | Metric | Result |
+          |---|---:|
+          | Runners | {len(results)} |
+          | Total generated | {total/1e9:.2f} GB |
+          | Minimum generation time | {min(times):.2f} s |
+          | Maximum generation time | {max(times):.2f} s |
+          | Average generation time | {statistics.mean(times):.2f} s |
+          | Wall-clock duration | {span:.2f} s |
+          | Minimum speed | {min(rates):.2f} MB/s |
+          | Maximum speed | {max(rates):.2f} MB/s |
+          | Average speed | {statistics.mean(rates):.2f} MB/s |
+          | Combined generation speed | {sum(rates)/1000:.3f} GB/s |
+          | Effective aggregate speed | {total/span/1e9:.3f} GB/s |
+          | Effective aggregate bitrate | {total*8/span/1e9:.3f} Gbps |
+          """
+
+          print(report)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write(report)
+          PY
