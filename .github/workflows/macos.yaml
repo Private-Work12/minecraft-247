@@ -1,0 +1,671 @@
+name: macOS 40 Runner Network Diagnostics
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  network-test:
+    name: macOS Runner ${{ matrix.runner }}
+    runs-on: macos-latest
+    timeout-minutes: 5
+
+    strategy:
+      fail-fast: false
+      max-parallel: 40
+      matrix:
+        runner:
+          - 1
+          - 2
+          - 3
+          - 4
+          - 5
+          - 6
+          - 7
+          - 8
+          - 9
+          - 10
+          - 11
+          - 12
+          - 13
+          - 14
+          - 15
+          - 16
+          - 17
+          - 18
+          - 19
+          - 20
+          - 21
+          - 22
+          - 23
+          - 24
+          - 25
+          - 26
+          - 27
+          - 28
+          - 29
+          - 30
+          - 31
+          - 32
+          - 33
+          - 34
+          - 35
+          - 36
+          - 37
+          - 38
+          - 39
+          - 40
+
+    steps:
+      - name: Collect network information
+        env:
+          RUNNER_ID: ${{ matrix.runner }}
+        shell: bash
+        run: |
+          mkdir -p results
+
+          python3 <<'PY'
+          import os
+          import json
+          import socket
+          import struct
+          import platform
+          import subprocess
+          import ipaddress
+          import secrets
+          import re
+          from datetime import datetime, timezone
+
+          runner = int(os.environ["RUNNER_ID"])
+
+          def cmd(args):
+              try:
+                  return subprocess.check_output(
+                      args,
+                      stderr=subprocess.DEVNULL,
+                      text=True,
+                      timeout=15
+                  ).strip()
+              except Exception:
+                  return ""
+
+          def curl(url, version=None):
+              args = [
+                  "curl", "-fsS",
+                  "--connect-timeout", "5",
+                  "--max-time", "10"
+              ]
+              if version:
+                  args.append("-" + str(version))
+              return cmd(args + [url])
+
+          def valid_ip(value, version):
+              try:
+                  return str(ipaddress.ip_address(value)) \
+                      if ipaddress.ip_address(value).version == version \
+                      else ""
+              except Exception:
+                  return ""
+
+          def ip_details(ip):
+              if not ip:
+                  return {}
+              try:
+                  return json.loads(
+                      curl(f"https://ipinfo.io/{ip}/json")
+                  )
+              except Exception:
+                  return {}
+
+          def stun(sock, host, port):
+              cookie = 0x2112A442
+              transaction = secrets.token_bytes(12)
+
+              request = struct.pack(
+                  "!HHI12s",
+                  0x0001, 0, cookie, transaction
+              )
+
+              try:
+                  dest = socket.getaddrinfo(
+                      host, port,
+                      socket.AF_INET,
+                      socket.SOCK_DGRAM
+                  )[0][4]
+
+                  sock.sendto(request, dest)
+                  response, sender = sock.recvfrom(2048)
+
+                  if len(response) < 20:
+                      return {"status": "Invalid response"}
+
+                  msg_type, length, received_cookie = struct.unpack(
+                      "!HHI", response[:8]
+                  )
+
+                  if (
+                      response[8:20] != transaction
+                      or received_cookie != cookie
+                      or msg_type != 0x0101
+                  ):
+                      return {"status": "Invalid STUN response"}
+
+                  pos = 20
+
+                  while pos + 4 <= min(len(response), 20 + length):
+                      attr_type, attr_len = struct.unpack(
+                          "!HH", response[pos:pos+4]
+                      )
+
+                      data = response[pos+4:pos+4+attr_len]
+
+                      if (
+                          attr_type in (0x0020, 0x0001)
+                          and len(data) >= 8
+                          and data[1] == 1
+                      ):
+                          mapped_port = struct.unpack(
+                              "!H", data[2:4]
+                          )[0]
+
+                          mapped_ip = struct.unpack(
+                              "!I", data[4:8]
+                          )[0]
+
+                          if attr_type == 0x0020:
+                              mapped_port ^= cookie >> 16
+                              mapped_ip ^= cookie
+
+                          return {
+                              "status": "OK",
+                              "server_ip": dest[0],
+                              "mapped_ip": socket.inet_ntoa(
+                                  struct.pack("!I", mapped_ip)
+                              ),
+                              "mapped_port": mapped_port
+                          }
+
+                      pos += 4 + ((attr_len + 3) & ~3)
+
+                  return {"status": "No mapped address"}
+
+              except Exception as e:
+                  return {"status": str(e)}
+
+          interfaces = cmd(["ifconfig", "-a"])
+
+          ipv4 = valid_ip(
+              curl("https://api.ipify.org", 4), 4
+          )
+
+          ipv6 = valid_ip(
+              curl("https://api6.ipify.org", 6), 6
+          )
+
+          route = cmd(["route", "-n", "get", "default"])
+
+          route6 = cmd([
+              "route", "-n", "get", "-inet6", "default"
+          ])
+
+          local_ipv4 = ""
+          local_ipv6 = ""
+
+          try:
+              with socket.socket(
+                  socket.AF_INET, socket.SOCK_DGRAM
+              ) as s:
+                  s.connect(("1.1.1.1", 443))
+                  local_ipv4 = s.getsockname()[0]
+          except Exception:
+              pass
+
+          try:
+              with socket.socket(
+                  socket.AF_INET6, socket.SOCK_DGRAM
+              ) as s:
+                  s.connect((
+                      "2606:4700:4700::1111", 443, 0, 0
+                  ))
+                  local_ipv6 = s.getsockname()[0]
+          except Exception:
+              pass
+
+          info4 = ip_details(ipv4)
+          info6 = ip_details(ipv6)
+
+          if local_ipv4 and ipv4:
+              if local_ipv4 == ipv4:
+                  nat = "No IPv4 address translation observed"
+              else:
+                  nat = "IPv4 NAT / egress translation"
+          else:
+              nat = "Unknown"
+
+          if local_ipv4:
+              addr = ipaddress.ip_address(local_ipv4)
+
+              if addr in ipaddress.ip_network("100.64.0.0/10"):
+                  address_type = "Shared CGNAT address space"
+              elif any(
+                  addr in ipaddress.ip_network(n)
+                  for n in [
+                      "10.0.0.0/8",
+                      "172.16.0.0/12",
+                      "192.168.0.0/16"
+                  ]
+              ):
+                  address_type = "RFC1918 private"
+              elif addr.is_global:
+                  address_type = "Globally routable"
+              else:
+                  address_type = "Other non-global"
+          else:
+              address_type = "Unknown"
+
+          stun_results = []
+
+          servers = [
+              ("stun.l.google.com", 19302),
+              ("stun.cloudflare.com", 3478)
+          ]
+
+          local_udp_port = None
+
+          with socket.socket(
+              socket.AF_INET, socket.SOCK_DGRAM
+          ) as s:
+              s.settimeout(4)
+              s.bind(("0.0.0.0", 0))
+              local_udp_port = s.getsockname()[1]
+
+              for host, port in servers:
+                  result = stun(s, host, port)
+                  result["server"] = host
+                  result["port"] = port
+                  stun_results.append(result)
+
+          successful = [
+              x for x in stun_results
+              if x.get("status") == "OK"
+          ]
+
+          mapping = {
+              (x["mapped_ip"], x["mapped_port"])
+              for x in successful
+          }
+
+          distinct_servers = {
+              x["server_ip"] for x in successful
+          }
+
+          if not successful:
+              udp_nat = "STUN unavailable or UDP blocked"
+          elif len(distinct_servers) < 2:
+              udp_nat = "Inconclusive: one STUN destination"
+          elif len(mapping) == 1:
+              udp_nat = "Consistent mapping across destinations"
+          else:
+              udp_nat = "Destination-dependent mapping observed"
+
+          if successful:
+              port_preservation = all(
+                  x["mapped_port"] == local_udp_port
+                  for x in successful
+              )
+          else:
+              port_preservation = None
+
+          org = info4.get("org", "")
+          match = re.match(r"^(AS\d+)\s*(.*)$", org)
+
+          asn = match.group(1) if match else "Unknown"
+          isp = match.group(2) if match else org or "Unknown"
+
+          def gateway(route_output):
+              match = re.search(
+                  r"gateway:\s*(\S+)", route_output
+              )
+              return match.group(1) if match else ""
+
+          report = {
+              "runner": runner,
+              "timestamp_utc": datetime.now(
+                  timezone.utc
+              ).isoformat(),
+              "hostname": socket.gethostname(),
+              "architecture": platform.machine(),
+              "macos_version": platform.mac_ver()[0],
+              "public_ipv4": ipv4,
+              "public_ipv6": ipv6,
+              "local_ipv4": local_ipv4,
+              "local_ipv6": local_ipv6,
+              "local_address_type": address_type,
+              "ipv4_gateway": gateway(route),
+              "ipv6_gateway": gateway(route6),
+              "asn": asn,
+              "isp": isp,
+              "organization": org,
+              "country": info4.get("country", ""),
+              "region": info4.get("region", ""),
+              "city": info4.get("city", ""),
+              "coordinates": info4.get("loc", ""),
+              "reverse_dns": info4.get("hostname", ""),
+              "ipv4_nat": nat,
+              "udp_nat_mapping": udp_nat,
+              "local_udp_port": local_udp_port,
+              "udp_port_preservation": port_preservation,
+              "stun_results": stun_results,
+              "ipv4_details": info4,
+              "ipv6_details": info6,
+              "interfaces": interfaces,
+              "ipv4_default_route": route,
+              "ipv6_default_route": route6,
+              "ipv4_routing_table": cmd([
+                  "netstat", "-rn", "-f", "inet"
+              ]),
+              "ipv6_routing_table": cmd([
+                  "netstat", "-rn", "-f", "inet6"
+              ])
+          }
+
+          with open(
+              f"results/runner-{runner:02d}.json", "w"
+          ) as f:
+              json.dump(report, f, indent=2)
+
+          print(json.dumps(report, indent=2))
+          PY
+
+      - name: Upload runner results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: network-runner-${{ matrix.runner }}
+          path: results/*.json
+          retention-days: 3
+          if-no-files-found: warn
+
+  aggregate:
+    name: Aggregate All 40 macOS Runners
+    runs-on: ubuntu-latest
+    needs: network-test
+    if: always()
+    timeout-minutes: 5
+
+    steps:
+      - name: Download runner results
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: network-runner-*
+          path: collected
+          merge-multiple: true
+
+      - name: Generate aggregate report
+        shell: bash
+        run: |
+          mkdir -p report
+
+          python3 <<'PY'
+          import os
+          import csv
+          import json
+          import glob
+          from collections import Counter
+
+          rows = []
+
+          for path in glob.glob("collected/**/*.json", recursive=True):
+              try:
+                  with open(path) as f:
+                      rows.append(json.load(f))
+              except Exception as e:
+                  print(f"Could not read {path}: {e}")
+
+          rows.sort(key=lambda x: x["runner"])
+
+          fields = [
+              "runner",
+              "timestamp_utc",
+              "hostname",
+              "macos_version",
+              "architecture",
+              "public_ipv4",
+              "public_ipv6",
+              "local_ipv4",
+              "local_ipv6",
+              "local_address_type",
+              "ipv4_gateway",
+              "ipv6_gateway",
+              "asn",
+              "isp",
+              "organization",
+              "country",
+              "region",
+              "city",
+              "coordinates",
+              "reverse_dns",
+              "ipv4_nat",
+              "udp_nat_mapping",
+              "local_udp_port",
+              "udp_port_preservation"
+          ]
+
+          with open("report/all-runners.json", "w") as f:
+              json.dump(rows, f, indent=2)
+
+          with open(
+              "report/all-runners.csv", "w", newline=""
+          ) as f:
+              writer = csv.DictWriter(
+                  f,
+                  fieldnames=fields,
+                  extrasaction="ignore"
+              )
+              writer.writeheader()
+              writer.writerows(rows)
+
+          def distribution(field):
+              return Counter(
+                  str(r.get(field) or "Unknown")
+                  for r in rows
+              )
+
+          ipv4_counts = Counter(
+              r["public_ipv4"] for r in rows
+              if r.get("public_ipv4")
+          )
+
+          ipv6_counts = Counter(
+              r["public_ipv6"] for r in rows
+              if r.get("public_ipv6")
+          )
+
+          duplicates = {
+              ip: count
+              for ip, count in ipv4_counts.items()
+              if count > 1
+          }
+
+          missing = sorted(
+              set(range(1, 41))
+              - {r["runner"] for r in rows}
+          )
+
+          stats = {
+              "requested_runners": 40,
+              "reported_runners": len(rows),
+              "missing_runners": missing,
+              "ipv4_available": sum(ipv4_counts.values()),
+              "ipv6_available": sum(ipv6_counts.values()),
+              "unique_ipv4_addresses": len(ipv4_counts),
+              "unique_ipv6_addresses": len(ipv6_counts),
+              "isp_distribution": dict(distribution("isp")),
+              "asn_distribution": dict(distribution("asn")),
+              "country_distribution": dict(distribution("country")),
+              "region_distribution": dict(distribution("region")),
+              "nat_distribution": dict(distribution("ipv4_nat")),
+              "udp_nat_distribution": dict(
+                  distribution("udp_nat_mapping")
+              ),
+              "duplicate_ipv4_addresses": duplicates,
+              "all_ipv4_addresses": dict(ipv4_counts),
+              "all_ipv6_addresses": dict(ipv6_counts)
+          }
+
+          with open("report/statistics.json", "w") as f:
+              json.dump(stats, f, indent=2)
+
+          def cell(value):
+              return str(value or "-").replace(
+                  "|", " / "
+              ).replace("\n", " ")
+
+          lines = [
+              "# macOS Runner Network Report",
+              "",
+              "## Overall Statistics",
+              "",
+              "| Metric | Value |",
+              "|---|---:|",
+              "| Requested runners | 40 |",
+              f"| Reported runners | {len(rows)} |",
+              f"| Missing runners | {len(missing)} |",
+              f"| IPv4 available | {sum(ipv4_counts.values())} |",
+              f"| Unique public IPv4 | {len(ipv4_counts)} |",
+              f"| IPv6 available | {sum(ipv6_counts.values())} |",
+              f"| Unique public IPv6 | {len(ipv6_counts)} |",
+              f"| Shared IPv4 addresses | {len(duplicates)} |",
+              f"| Unique ISPs | {len(distribution('isp'))} |",
+              f"| Unique ASNs | {len(distribution('asn'))} |",
+              ""
+          ]
+
+          if missing:
+              lines.append(f"Missing runner IDs: {missing}")
+              lines.append("")
+
+          sections = [
+              ("ISP Distribution", "isp"),
+              ("ASN Distribution", "asn"),
+              ("Country Distribution", "country"),
+              ("Region Distribution", "region"),
+              ("IPv4 NAT Distribution", "ipv4_nat"),
+              ("UDP NAT Mapping", "udp_nat_mapping"),
+              ("Local Address Types", "local_address_type"),
+              ("UDP Port Preservation", "udp_port_preservation"),
+              ("macOS Versions", "macos_version"),
+              ("CPU Architecture", "architecture")
+          ]
+
+          for title, field in sections:
+              lines.extend([
+                  f"## {title}",
+                  "",
+                  "| Value | Runners | Percentage |",
+                  "|---|---:|---:|"
+              ])
+
+              for value, count in distribution(field).most_common():
+                  percent = 100 * count / len(rows) if rows else 0
+
+                  lines.append(
+                      f"| {cell(value)} | {count} | {percent:.2f}% |"
+                  )
+
+              lines.append("")
+
+          lines.extend([
+              "## Shared Public IPv4 Addresses",
+              "",
+              "| IPv4 Address | Count | Runner IDs |",
+              "|---|---:|---|"
+          ])
+
+          for ip, count in duplicates.items():
+              ids = [
+                  str(r["runner"]) for r in rows
+                  if r.get("public_ipv4") == ip
+              ]
+
+              lines.append(
+                  f"| {ip} | {count} | {', '.join(ids)} |"
+              )
+
+          if not duplicates:
+              lines.append("| None observed | 0 | - |")
+
+          lines.extend([
+              "",
+              "## Individual Runner Results",
+              "",
+              "| ID | Public IPv4 | Public IPv6 | Local IPv4 | "
+              "ASN | ISP | Location | IPv4 NAT | UDP Mapping |",
+              "|---:|---|---|---|---|---|---|---|---|"
+          ])
+
+          for r in rows:
+              location = ", ".join(filter(None, [
+                  r.get("city"),
+                  r.get("region"),
+                  r.get("country")
+              ]))
+
+              values = [
+                  r["runner"],
+                  r.get("public_ipv4"),
+                  r.get("public_ipv6"),
+                  r.get("local_ipv4"),
+                  r.get("asn"),
+                  r.get("isp"),
+                  location,
+                  r.get("ipv4_nat"),
+                  r.get("udp_nat_mapping")
+              ]
+
+              lines.append(
+                  "| " + " | ".join(map(cell, values)) + " |"
+              )
+
+          lines.extend([
+              "",
+              "## All Public IPv4 Addresses",
+              "",
+              "| IPv4 Address | Runner Count |",
+              "|---|---:|"
+          ])
+
+          for ip, count in ipv4_counts.most_common():
+              lines.append(f"| {ip} | {count} |")
+
+          lines.extend([
+              "",
+              "## All Public IPv6 Addresses",
+              "",
+              "| IPv6 Address | Runner Count |",
+              "|---|---:|"
+          ])
+
+          for ip, count in ipv6_counts.most_common():
+              lines.append(f"| {ip} | {count} |")
+
+          markdown = "\n".join(lines)
+
+          with open("report/report.md", "w") as f:
+              f.write(markdown)
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write(markdown)
+
+          print(markdown)
+          PY
+
+      - name: Upload final aggregate report
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-40-network-aggregate
+          path: report/
+          retention-days: 7
