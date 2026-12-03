@@ -1,19 +1,70 @@
-name: Generate and Upload Binary
+name: Matrix Upload Bandwidth Test
 
 on:
   workflow_dispatch:
+    inputs:
+      runners:
+        description: 'Number of matrix runners (1-5)'
+        required: true
+        default: '3'
+        type: number
+
+      bucket:
+        description: 'Authorized GCS test bucket name'
+        required: true
+        type: string
 
 permissions:
   contents: read
   id-token: write
 
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+
+    outputs:
+      matrix: ${{ steps.generate.outputs.matrix }}
+
+    steps:
+      - name: Generate dynamic matrix
+        id: generate
+        env:
+          N: ${{ inputs.runners }}
+        run: |
+          python3 <<'PY'
+          import json
+          import os
+
+          n = int(os.environ["N"])
+
+          if not 1 <= n <= 50:
+              raise SystemExit("Runner count must be 1-5")
+
+          matrix = list(range(1, n + 1))
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"matrix={json.dumps(matrix)}\n")
+
+          print("Generated matrix:", matrix)
+          PY
+
   upload:
+    needs: prepare
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        n: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+
+    env:
+      N: ${{ matrix.n }}
+      BUCKET: ${{ inputs.bucket }}
+
     steps:
-      - name: Checkout repository
+      - name: Checkout
         uses: actions/checkout@v4
 
       - name: Authenticate to Google Cloud
@@ -22,37 +73,174 @@ jobs:
           project_id: data-manage-project
           workload_identity_provider: 'projects/623642725558/locations/global/workloadIdentityPools/github-pool/providers/github-provider'
           service_account: 'storage-uploader@data-manage-project.iam.gserviceaccount.com'
-          create_credentials_file: true
-          export_environment_variables: true
 
       - name: Setup Google Cloud CLI
-        uses: google-github-actions/setup-gcloud@v2
+        uses: google-github-actions/setup-gcloud@v3
 
-      - name: Verify authentication
+      - name: Generate binary
         run: |
-          gcloud auth list
-          gcloud config list
-          gcloud auth print-access-token > /dev/null
-          echo "Authentication successful"
+          dd if=/dev/urandom \
+            of="generates${N}.bin" \
+            bs=1M count=16 status=progress
 
-      - name: Generate binary file
-        run: |
-          dd if=/dev/urandom of=generated.bin bs=1M count=1 status=progress
-          ls -lh generated.bin
-          sha256sum generated.bin
+          ls -lh "generates${N}.bin"
 
-      - name: Upload binary to GCS
+      - name: Measure upload bandwidth
         run: |
-          gcloud storage cp generated.bin \
-            gs://shuoshuo/recordings/generated.bin \
-            --content-type=application/octet-stream \
-            --if-generation-match=0
+          python3 <<'PY'
+          import os
+          import time
+          import json
+          import subprocess
 
-      - name: Verify uploaded object
-        run: |
-          gcloud storage objects describe \
-            gs://shuoshuo/recordings/generated.bin
+          n = int(os.environ["N"])
+          bucket = os.environ["BUCKET"]
+          run_id = os.environ["GITHUB_RUN_ID"]
+          attempt = os.environ["GITHUB_RUN_ATTEMPT"]
 
-      - name: Print public URL
+          filename = f"generates{n}.bin"
+          size = os.path.getsize(filename)
+
+          destination = (
+              f"gs://{bucket}/benchmarks/"
+              f"{run_id}-{attempt}/{filename}"
+          )
+
+          start = time.time()
+          monotonic_start = time.perf_counter()
+
+          result = subprocess.run([
+              "gcloud", "storage", "cp",
+              filename, destination,
+              "--if-generation-match=0",
+              "--content-type=application/octet-stream"
+          ])
+
+          elapsed = time.perf_counter() - monotonic_start
+          end = time.time()
+
+          success = result.returncode == 0
+          transferred = size if success else 0
+          mbps = transferred * 8 / elapsed / 1e6
+
+          stats = {
+              "runner": n,
+              "filename": filename,
+              "bytes": transferred,
+              "start": start,
+              "end": end,
+              "seconds": elapsed,
+              "mbps": mbps,
+              "success": success
+          }
+
+          with open(f"result-{n}.json", "w") as f:
+              json.dump(stats, f, indent=2)
+
+          print(json.dumps(stats, indent=2))
+
+          if not success:
+              raise SystemExit(result.returncode)
+          PY
+
+      - name: Save bandwidth results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bandwidth-${{ matrix.n }}
+          path: result-${{ matrix.n }}.json
+          retention-days: 1
+
+  aggregate:
+    needs: [prepare, upload]
+    if: always() && needs.prepare.result == 'success'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download bandwidth results
+        uses: actions/download-artifact@v5
+        with:
+          pattern: bandwidth-*
+          path: results
+          merge-multiple: true
+
+      - name: Calculate aggregate bandwidth
+        env:
+          EXPECTED: ${{ inputs.runners }}
         run: |
-          echo "https://storage.googleapis.com/shuoshuo/recordings/generated.bin"
+          python3 <<'PY'
+          import json
+          import glob
+          import os
+          import statistics
+
+          results = []
+
+          for file in glob.glob("results/result-*.json"):
+              with open(file) as f:
+                  results.append(json.load(f))
+
+          results.sort(key=lambda x: x["runner"])
+
+          successful = [r for r in results if r["success"]]
+
+          if not successful:
+              raise SystemExit("No successful uploads")
+
+          total_bytes = sum(r["bytes"] for r in successful)
+          total_mib = total_bytes / (1024 ** 2)
+
+          first_start = min(r["start"] for r in successful)
+          last_end = max(r["end"] for r in successful)
+
+          wall_time = last_end - first_start
+
+          rates = [r["mbps"] for r in successful]
+
+          sum_mbps = sum(rates)
+          avg_mbps = statistics.mean(rates)
+          aggregate_mbps = total_bytes * 8 / wall_time / 1e6
+
+          expected = int(os.environ["EXPECTED"])
+
+          lines = [
+              "## Upload Bandwidth Results",
+              "",
+              "| Runner | File | MiB | Seconds | Mbps | Status |",
+              "|---:|---|---:|---:|---:|---|"
+          ]
+
+          for r in results:
+              status = "Success" if r["success"] else "Failed"
+              lines.append(
+                  f'| {r["runner"]} | {r["filename"]} | '
+                  f'{r["bytes"]/1048576:.2f} | '
+                  f'{r["seconds"]:.3f} | '
+                  f'{r["mbps"]:.2f} | {status} |'
+              )
+
+          lines.extend([
+              "",
+              "## Aggregate Results",
+              "",
+              "| Metric | Value |",
+              "|---|---:|",
+              f"| Expected runners | {expected} |",
+              f"| Successful uploads | {len(successful)} |",
+              f"| Missing results | {expected-len(results)} |",
+              f"| Total uploaded | {total_mib:.2f} MiB |",
+              f"| Upload wall-clock span | {wall_time:.3f} s |",
+              f"| Average runner bandwidth | {avg_mbps:.2f} Mbps |",
+              f"| Minimum runner bandwidth | {min(rates):.2f} Mbps |",
+              f"| Maximum runner bandwidth | {max(rates):.2f} Mbps |",
+              f"| Sum of runner bandwidths | {sum_mbps:.2f} Mbps |",
+              f"| Effective aggregate bandwidth | {aggregate_mbps:.2f} Mbps |"
+          ])
+
+          report = "\n".join(lines)
+
+          print(report)
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write(report + "\n")
+          PY
