@@ -1,18 +1,24 @@
-name: Matrix Upload Bandwidth Test
+name: 100GB GCS Matrix Upload Test
 
 on:
   workflow_dispatch:
     inputs:
       runners:
-        description: 'Number of matrix runners (1-5)'
+        description: 'Number of parallel runners'
         required: true
-        default: '3'
+        default: '2'
         type: number
 
       bucket:
-        description: 'Authorized GCS test bucket name'
+        description: 'Your private GCS bucket name'
         required: true
         type: string
+
+      size_gb:
+        description: 'File size per runner in GB'
+        required: true
+        default: '100'
+        type: number
 
 permissions:
   contents: read
@@ -26,32 +32,38 @@ jobs:
       matrix: ${{ steps.generate.outputs.matrix }}
 
     steps:
-      - name: Generate dynamic matrix
+      - name: Generate matrix
         id: generate
         env:
           N: ${{ inputs.runners }}
+          SIZE_GB: ${{ inputs.size_gb }}
         run: |
           python3 <<'PY'
-          import json
           import os
+          import json
 
           n = int(os.environ["N"])
+          size = int(os.environ["SIZE_GB"])
 
-          if not 1 <= n <= 50:
-              raise SystemExit("Runner count must be 1-5")
+          if not 1 <= n <= 256:
+              raise SystemExit("Invalid matrix size")
+
+          if not 1 <= size <= 100:
+              raise SystemExit("File size must be 1-100 GB")
 
           matrix = list(range(1, n + 1))
 
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
               f.write(f"matrix={json.dumps(matrix)}\n")
 
-          print("Generated matrix:", matrix)
+          print("Matrix:", matrix)
+          print("Total upload:", n * size, "GB")
           PY
 
   upload:
     needs: prepare
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 120
 
     strategy:
       fail-fast: false
@@ -61,6 +73,7 @@ jobs:
     env:
       N: ${{ matrix.n }}
       BUCKET: ${{ inputs.bucket }}
+      SIZE_GB: ${{ inputs.size_gb }}
 
     steps:
       - name: Checkout
@@ -76,15 +89,12 @@ jobs:
       - name: Setup Google Cloud CLI
         uses: google-github-actions/setup-gcloud@v3
 
-      - name: Generate binary
+      - name: Benchmark random data generation
         run: |
-          dd if=/dev/urandom \
-            of="generates${N}.bin" \
-            bs=1M count=16 status=progress
+          dd if=/dev/urandom of=/dev/null \
+            bs=4M count=256 status=progress
 
-          ls -lh "generates${N}.bin"
-
-      - name: Measure upload bandwidth
+      - name: Generate and stream upload
         run: |
           python3 <<'PY'
           import os
@@ -93,43 +103,56 @@ jobs:
           import subprocess
 
           n = int(os.environ["N"])
+          size = int(os.environ["SIZE_GB"]) * 1000000000
           bucket = os.environ["BUCKET"]
           run_id = os.environ["GITHUB_RUN_ID"]
           attempt = os.environ["GITHUB_RUN_ATTEMPT"]
 
           filename = f"generates{n}.bin"
-          size = os.path.getsize(filename)
 
           destination = (
-              f"gs://{bucket}/benchmarks/"
+              f"gs://{bucket}/test/"
               f"{run_id}-{attempt}/{filename}"
           )
 
+          print("Destination:", destination, flush=True)
+          print("Bytes:", size, flush=True)
+
           start = time.time()
-          monotonic_start = time.perf_counter()
+          timer = time.monotonic()
 
-          result = subprocess.run([
+          generator = subprocess.Popen(
+              ["head", "-c", str(size), "/dev/urandom"],
+              stdout=subprocess.PIPE
+          )
+
+          uploader = subprocess.Popen([
               "gcloud", "storage", "cp",
-              filename, destination,
-              "--if-generation-match=0",
-              "--content-type=application/octet-stream"
-          ])
+              "-", destination,
+              "--content-type=application/octet-stream",
+              "--if-generation-match=0"
+          ], stdin=generator.stdout)
 
-          elapsed = time.perf_counter() - monotonic_start
+          generator.stdout.close()
+
+          upload_rc = uploader.wait()
+          generate_rc = generator.wait()
+
+          elapsed = time.monotonic() - timer
           end = time.time()
 
-          success = result.returncode == 0
+          success = upload_rc == 0 and generate_rc == 0
           transferred = size if success else 0
-          mbps = transferred * 8 / elapsed / 1e6
 
           stats = {
               "runner": n,
-              "filename": filename,
+              "file": filename,
+              "destination": destination,
               "bytes": transferred,
               "start": start,
               "end": end,
               "seconds": elapsed,
-              "mbps": mbps,
+              "mbps": transferred * 8 / elapsed / 1e6,
               "success": success
           }
 
@@ -139,10 +162,10 @@ jobs:
           print(json.dumps(stats, indent=2))
 
           if not success:
-              raise SystemExit(result.returncode)
+              raise SystemExit("Upload failed")
           PY
 
-      - name: Save bandwidth results
+      - name: Save measurements
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -156,88 +179,83 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Download bandwidth results
+      - name: Download measurements
         uses: actions/download-artifact@v5
         with:
           pattern: bandwidth-*
           path: results
           merge-multiple: true
 
-      - name: Calculate aggregate bandwidth
+      - name: Aggregate bandwidth
         env:
           EXPECTED: ${{ inputs.runners }}
         run: |
           python3 <<'PY'
-          import json
-          import glob
           import os
+          import glob
+          import json
           import statistics
 
           results = []
 
-          for file in glob.glob("results/result-*.json"):
+          for file in glob.glob("results/*.json"):
               with open(file) as f:
                   results.append(json.load(f))
 
-          results.sort(key=lambda x: x["runner"])
+          results.sort(key=lambda r: r["runner"])
 
           successful = [r for r in results if r["success"]]
 
           if not successful:
               raise SystemExit("No successful uploads")
 
-          total_bytes = sum(r["bytes"] for r in successful)
-          total_mib = total_bytes / (1024 ** 2)
-
-          first_start = min(r["start"] for r in successful)
-          last_end = max(r["end"] for r in successful)
-
-          wall_time = last_end - first_start
-
+          total = sum(r["bytes"] for r in successful)
           rates = [r["mbps"] for r in successful]
 
-          sum_mbps = sum(rates)
-          avg_mbps = statistics.mean(rates)
-          aggregate_mbps = total_bytes * 8 / wall_time / 1e6
+          span = (
+              max(r["end"] for r in successful)
+              - min(r["start"] for r in successful)
+          )
 
-          expected = int(os.environ["EXPECTED"])
+          aggregate = total * 8 / span / 1e6
 
           lines = [
-              "## Upload Bandwidth Results",
+              "## Matrix Upload Results",
               "",
-              "| Runner | File | MiB | Seconds | Mbps | Status |",
-              "|---:|---|---:|---:|---:|---|"
+              "| Runner | GB | Seconds | Mbps | Status |",
+              "|---:|---:|---:|---:|---|"
           ]
 
           for r in results:
               status = "Success" if r["success"] else "Failed"
+
               lines.append(
-                  f'| {r["runner"]} | {r["filename"]} | '
-                  f'{r["bytes"]/1048576:.2f} | '
-                  f'{r["seconds"]:.3f} | '
+                  f'| {r["runner"]} | '
+                  f'{r["bytes"]/1e9:.2f} | '
+                  f'{r["seconds"]:.2f} | '
                   f'{r["mbps"]:.2f} | {status} |'
               )
 
           lines.extend([
               "",
-              "## Aggregate Results",
+              "## Aggregate Statistics",
               "",
-              "| Metric | Value |",
+              "| Metric | Result |",
               "|---|---:|",
-              f"| Expected runners | {expected} |",
+              f"| Requested runners | {os.environ['EXPECTED']} |",
               f"| Successful uploads | {len(successful)} |",
-              f"| Missing results | {expected-len(results)} |",
-              f"| Total uploaded | {total_mib:.2f} MiB |",
-              f"| Upload wall-clock span | {wall_time:.3f} s |",
-              f"| Average runner bandwidth | {avg_mbps:.2f} Mbps |",
-              f"| Minimum runner bandwidth | {min(rates):.2f} Mbps |",
-              f"| Maximum runner bandwidth | {max(rates):.2f} Mbps |",
-              f"| Sum of runner bandwidths | {sum_mbps:.2f} Mbps |",
-              f"| Effective aggregate bandwidth | {aggregate_mbps:.2f} Mbps |"
+              f"| Total uploaded | {total/1e9:.2f} GB |",
+              f"| Total uploaded | {total/1e12:.3f} TB |",
+              f"| Wall-clock duration | {span:.2f} seconds |",
+              f"| Average bandwidth | {statistics.mean(rates):.2f} Mbps |",
+              f"| Minimum bandwidth | {min(rates):.2f} Mbps |",
+              f"| Maximum bandwidth | {max(rates):.2f} Mbps |",
+              f"| Sum of bandwidths | {sum(rates):.2f} Mbps |",
+              f"| Effective aggregate | {aggregate:.2f} Mbps |",
+              f"| Effective aggregate | {aggregate/1000:.3f} Gbps |"
           ])
 
           report = "\n".join(lines)
-
           print(report)
 
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
