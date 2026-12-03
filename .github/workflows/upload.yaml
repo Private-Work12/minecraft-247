@@ -1,0 +1,45 @@
+name: Generate and Upload Binary
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v3
+        with:
+          project_id: data-manage-project
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+
+      - name: Setup Google Cloud CLI
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Generate binary file
+        run: |
+          dd if=/dev/urandom of=generated.bin bs=1M count=1
+          ls -lh generated.bin
+          sha256sum generated.bin
+
+      - name: Upload binary to GCS
+        run: |
+          gcloud storage cp generated.bin \
+            gs://shuoshuo/recordings/generated.bin \
+            --if-generation-match=0 \
+            --content-type=application/octet-stream
+
+      - name: Verify upload
+        run: |
+          gcloud storage objects describe \
+            gs://shuoshuo/recordings/generated.bin
