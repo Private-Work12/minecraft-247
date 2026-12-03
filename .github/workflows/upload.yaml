@@ -1,4 +1,4 @@
-name: 100GB GCS Matrix Upload Test
+name: 5GB GCS Parallel Composite Upload Test
 
 on:
   workflow_dispatch:
@@ -14,10 +14,10 @@ on:
         required: true
         type: string
 
-      size_gb:
-        description: 'File size per runner in GB'
+      threads:
+        description: 'Parallel upload threads per runner'
         required: true
-        default: '100'
+        default: '16'
         type: number
 
 permissions:
@@ -36,20 +36,20 @@ jobs:
         id: generate
         env:
           N: ${{ inputs.runners }}
-          SIZE_GB: ${{ inputs.size_gb }}
+          THREADS: ${{ inputs.threads }}
         run: |
           python3 <<'PY'
           import os
           import json
 
           n = int(os.environ["N"])
-          size = int(os.environ["SIZE_GB"])
+          threads = int(os.environ["THREADS"])
 
           if not 1 <= n <= 256:
               raise SystemExit("Invalid matrix size")
 
-          if not 1 <= size <= 100:
-              raise SystemExit("File size must be 1-100 GB")
+          if not 1 <= threads <= 32:
+              raise SystemExit("Threads must be 1-32")
 
           matrix = list(range(1, n + 1))
 
@@ -57,7 +57,9 @@ jobs:
               f.write(f"matrix={json.dumps(matrix)}\n")
 
           print("Matrix:", matrix)
-          print("Total upload:", n * size, "GB")
+          print("File size per runner: 5 GB")
+          print("Total upload:", n * 5, "GB")
+          print("Threads per runner:", threads)
           PY
 
   upload:
@@ -73,7 +75,8 @@ jobs:
     env:
       N: ${{ matrix.n }}
       BUCKET: ${{ inputs.bucket }}
-      SIZE_GB: ${{ inputs.size_gb }}
+      THREADS: ${{ inputs.threads }}
+      SIZE_BYTES: '5000000000'
 
     steps:
       - name: Checkout
@@ -89,80 +92,264 @@ jobs:
       - name: Setup Google Cloud CLI
         uses: google-github-actions/setup-gcloud@v3
 
-      - name: Benchmark random data generation
+      - name: Inspect runner hardware
         run: |
-          dd if=/dev/urandom of=/dev/null \
-            bs=4M count=256 status=progress
+          echo "===== CPU ====="
+          lscpu
 
-      - name: Generate and stream upload
+          echo "===== MEMORY ====="
+          free -h
+
+          echo "===== DISKS ====="
+          lsblk -o NAME,SIZE,TYPE,MODEL,MOUNTPOINTS
+
+          echo "===== AVAILABLE STORAGE ====="
+          df -h
+
+          echo "===== VIRTUALIZATION ====="
+          systemd-detect-virt || true
+
+      - name: Configure parallel composite uploads
+        run: |
+          gcloud config set storage/parallel_composite_upload_enabled True
+          gcloud config set storage/parallel_composite_upload_threshold 150M
+          gcloud config set storage/parallel_composite_upload_component_size 256M
+          gcloud config set storage/parallel_composite_upload_compatibility_check True
+
+          gcloud config set storage/process_count 1
+          gcloud config set storage/thread_count "$THREADS"
+
+          gcloud config list
+
+      - name: Generate 5GB file and upload in parallel
         run: |
           python3 <<'PY'
           import os
           import time
           import json
+          import shutil
           import subprocess
+          import traceback
 
           n = int(os.environ["N"])
-          size = int(os.environ["SIZE_GB"]) * 1000000000
+          size = int(os.environ["SIZE_BYTES"])
+          threads = int(os.environ["THREADS"])
+
           bucket = os.environ["BUCKET"]
           run_id = os.environ["GITHUB_RUN_ID"]
           attempt = os.environ["GITHUB_RUN_ATTEMPT"]
 
           filename = f"generates{n}.bin"
 
+          filepath = os.path.join(
+              os.environ["RUNNER_TEMP"],
+              filename
+          )
+
           destination = (
               f"gs://{bucket}/test/"
               f"{run_id}-{attempt}/{filename}"
           )
 
-          print("Destination:", destination, flush=True)
-          print("Bytes:", size, flush=True)
-
-          start = time.time()
-          timer = time.monotonic()
-
-          generator = subprocess.Popen(
-              ["head", "-c", str(size), "/dev/urandom"],
-              stdout=subprocess.PIPE
-          )
-
-          uploader = subprocess.Popen([
-              "gcloud", "storage", "cp",
-              "-", destination,
-              "--content-type=application/octet-stream",
-              "--if-generation-match=0"
-          ], stdin=generator.stdout)
-
-          generator.stdout.close()
-
-          upload_rc = uploader.wait()
-          generate_rc = generator.wait()
-
-          elapsed = time.monotonic() - timer
-          end = time.time()
-
-          success = upload_rc == 0 and generate_rc == 0
-          transferred = size if success else 0
-
           stats = {
               "runner": n,
               "file": filename,
               "destination": destination,
-              "bytes": transferred,
-              "start": start,
-              "end": end,
-              "seconds": elapsed,
-              "mbps": transferred * 8 / elapsed / 1e6,
-              "success": success
+              "threads": threads,
+              "generated_bytes": 0,
+              "bytes": 0,
+              "generation_seconds": 0,
+              "generation_mbps": 0,
+              "generation_mb_s": 0,
+              "start": 0,
+              "end": 0,
+              "seconds": 0,
+              "mbps": 0,
+              "mb_s": 0,
+              "success": False,
+              "error": None
           }
 
-          with open(f"result-{n}.json", "w") as f:
-              json.dump(stats, f, indent=2)
+          try:
+              free = shutil.disk_usage(
+                  os.environ["RUNNER_TEMP"]
+              ).free
 
-          print(json.dumps(stats, indent=2))
+              print("Free disk space:", free / 1e9, "GB")
+              print("Destination:", destination)
+              print("File size:", size, "bytes")
+              print("Parallel threads:", threads, flush=True)
 
-          if not success:
-              raise SystemExit("Upload failed")
+              if free < size + 1000000000:
+                  raise RuntimeError("Insufficient disk space")
+
+              # ==========================================
+              # PHASE 1: GENERATE RANDOM FILE ON DISK
+              # ==========================================
+
+              print("\n===== GENERATING 5GB FILE =====",
+                    flush=True)
+
+              gen_start = time.time()
+              gen_timer = time.monotonic()
+
+              with open(filepath, "wb") as output:
+                  subprocess.run(
+                      [
+                          "head",
+                          "-c",
+                          str(size),
+                          "/dev/urandom"
+                      ],
+                      stdout=output,
+                      check=True
+                  )
+
+                  output.flush()
+                  os.fsync(output.fileno())
+
+              gen_seconds = time.monotonic() - gen_timer
+              gen_end = time.time()
+
+              actual_size = os.path.getsize(filepath)
+
+              if actual_size != size:
+                  raise RuntimeError("Incorrect generated file size")
+
+              stats.update({
+                  "generated_bytes": actual_size,
+                  "generation_start": gen_start,
+                  "generation_end": gen_end,
+                  "generation_seconds": gen_seconds,
+                  "generation_mbps": actual_size * 8 / gen_seconds / 1e6,
+                  "generation_mb_s": actual_size / gen_seconds / 1e6
+              })
+
+              print(
+                  f"Generated: {actual_size / 1e9:.2f} GB"
+              )
+
+              print(
+                  f"Generation time: {gen_seconds:.2f} seconds"
+              )
+
+              print(
+                  f"Generation speed: "
+                  f"{stats['generation_mb_s']:.2f} MB/s",
+                  flush=True
+              )
+
+              subprocess.run(
+                  ["df", "-h", filepath],
+                  check=False
+              )
+
+              # ==========================================
+              # PHASE 2: PARALLEL COMPOSITE UPLOAD
+              # ==========================================
+
+              print("\n===== PARALLEL COMPOSITE UPLOAD =====",
+                    flush=True)
+
+              stats["start"] = time.time()
+              upload_timer = time.monotonic()
+
+              command = [
+                  "gcloud",
+                  "storage",
+                  "cp",
+                  filepath,
+                  destination,
+                  "--content-type=application/octet-stream",
+                  "--if-generation-match=0"
+              ]
+
+              print("Command:", " ".join(command),
+                    flush=True)
+
+              result = subprocess.run(command)
+
+              stats["seconds"] = (
+                  time.monotonic() - upload_timer
+              )
+
+              stats["end"] = time.time()
+
+              if result.returncode != 0:
+                  raise RuntimeError(
+                      f"gcloud exited with {result.returncode}"
+                  )
+
+              # ==========================================
+              # PHASE 3: VERIFY REMOTE OBJECT
+              # ==========================================
+
+              print("\n===== VERIFYING GCS OBJECT =====",
+                    flush=True)
+
+              metadata = subprocess.check_output([
+                  "gcloud",
+                  "storage",
+                  "objects",
+                  "describe",
+                  destination,
+                  "--format=json"
+              ], text=True)
+
+              metadata = json.loads(metadata)
+
+              remote_size = int(metadata["size"])
+
+              if remote_size != actual_size:
+                  raise RuntimeError(
+                      f"Remote size mismatch: {remote_size}"
+                  )
+
+              component_count = metadata.get(
+                  "component_count",
+                  metadata.get("componentCount", 0)
+              )
+
+              stats.update({
+                  "bytes": remote_size,
+                  "component_count": component_count,
+                  "mbps": remote_size * 8 / stats["seconds"] / 1e6,
+                  "mb_s": remote_size / stats["seconds"] / 1e6,
+                  "success": True
+              })
+
+              print("Remote object size:", remote_size)
+              print("Composite components:", component_count)
+
+              print(
+                  f"Upload speed: {stats['mb_s']:.2f} MB/s"
+              )
+
+              print(
+                  f"Upload bitrate: {stats['mbps']:.2f} Mbps"
+              )
+
+              print(
+                  f"Upload duration: {stats['seconds']:.2f} seconds"
+              )
+
+          except Exception as e:
+              stats["error"] = str(e)
+              traceback.print_exc()
+
+          finally:
+              if os.path.exists(filepath):
+                  os.remove(filepath)
+                  print("Local file deleted")
+
+              with open(f"result-{n}.json", "w") as f:
+                  json.dump(stats, f, indent=2)
+
+              print("\n===== FINAL RESULT =====")
+              print(json.dumps(stats, indent=2))
+
+          if not stats["success"]:
+              raise SystemExit("Upload or verification failed")
           PY
 
       - name: Save measurements
@@ -189,12 +376,16 @@ jobs:
       - name: Aggregate bandwidth
         env:
           EXPECTED: ${{ inputs.runners }}
+          THREADS: ${{ inputs.threads }}
         run: |
           python3 <<'PY'
           import os
           import glob
           import json
           import statistics
+
+          expected = int(os.environ["EXPECTED"])
+          threads = int(os.environ["THREADS"])
 
           results = []
 
@@ -204,60 +395,168 @@ jobs:
 
           results.sort(key=lambda r: r["runner"])
 
-          successful = [r for r in results if r["success"]]
+          successful = [
+              r for r in results if r["success"]
+          ]
 
-          if not successful:
-              raise SystemExit("No successful uploads")
+          generated = [
+              r for r in results
+              if r["generated_bytes"] > 0
+          ]
 
-          total = sum(r["bytes"] for r in successful)
-          rates = [r["mbps"] for r in successful]
+          failed = [
+              r for r in results if not r["success"]
+          ]
 
-          span = (
-              max(r["end"] for r in successful)
-              - min(r["start"] for r in successful)
-          )
-
-          aggregate = total * 8 / span / 1e6
+          missing = expected - len(results)
 
           lines = [
-              "## Matrix Upload Results",
+              "## Individual Runner Results",
               "",
-              "| Runner | GB | Seconds | Mbps | Status |",
-              "|---:|---:|---:|---:|---|"
+              "| Runner | Generated GB | Generation s | Generation MB/s | Upload GB | Upload s | Upload MB/s | Upload Mbps | Components | Status |",
+              "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|"
           ]
 
           for r in results:
-              status = "Success" if r["success"] else "Failed"
+              status = (
+                  "Success" if r["success"] else "Failed"
+              )
 
               lines.append(
                   f'| {r["runner"]} | '
+                  f'{r["generated_bytes"]/1e9:.2f} | '
+                  f'{r["generation_seconds"]:.2f} | '
+                  f'{r["generation_mb_s"]:.2f} | '
                   f'{r["bytes"]/1e9:.2f} | '
                   f'{r["seconds"]:.2f} | '
-                  f'{r["mbps"]:.2f} | {status} |'
+                  f'{r["mb_s"]:.2f} | '
+                  f'{r["mbps"]:.2f} | '
+                  f'{r.get("component_count", 0)} | '
+                  f'{status} |'
               )
 
           lines.extend([
               "",
-              "## Aggregate Statistics",
+              "## Runner Statistics",
               "",
               "| Metric | Result |",
               "|---|---:|",
-              f"| Requested runners | {os.environ['EXPECTED']} |",
-              f"| Successful uploads | {len(successful)} |",
-              f"| Total uploaded | {total/1e9:.2f} GB |",
-              f"| Total uploaded | {total/1e12:.3f} TB |",
-              f"| Wall-clock duration | {span:.2f} seconds |",
-              f"| Average bandwidth | {statistics.mean(rates):.2f} Mbps |",
-              f"| Minimum bandwidth | {min(rates):.2f} Mbps |",
-              f"| Maximum bandwidth | {max(rates):.2f} Mbps |",
-              f"| Sum of bandwidths | {sum(rates):.2f} Mbps |",
-              f"| Effective aggregate | {aggregate:.2f} Mbps |",
-              f"| Effective aggregate | {aggregate/1000:.3f} Gbps |"
+              f"| Requested runners | {expected} |",
+              f"| Successful runners | {len(successful)} |",
+              f"| Failed runners | {len(failed)} |",
+              f"| Missing results | {missing} |",
+              f"| Threads per runner | {threads} |",
+              f"| Configured total upload workers | {expected * threads} |"
           ])
 
+          if generated:
+              gen_total = sum(
+                  r["generated_bytes"] for r in generated
+              )
+
+              gen_rates = [
+                  r["generation_mb_s"] for r in generated
+              ]
+
+              gen_times = [
+                  r["generation_seconds"] for r in generated
+              ]
+
+              gen_span = (
+                  max(r["generation_end"] for r in generated)
+                  - min(r["generation_start"] for r in generated)
+              )
+
+              lines.extend([
+                  "",
+                  "## Data Generation Statistics",
+                  "",
+                  "| Metric | Result |",
+                  "|---|---:|",
+                  f"| Total generated | {gen_total/1e9:.2f} GB |",
+                  f"| Minimum generation time | {min(gen_times):.2f} s |",
+                  f"| Maximum generation time | {max(gen_times):.2f} s |",
+                  f"| Average generation time | {statistics.mean(gen_times):.2f} s |",
+                  f"| Generation wall-clock duration | {gen_span:.2f} s |",
+                  f"| Minimum speed | {min(gen_rates):.2f} MB/s |",
+                  f"| Maximum speed | {max(gen_rates):.2f} MB/s |",
+                  f"| Average speed | {statistics.mean(gen_rates):.2f} MB/s |",
+                  f"| Median speed | {statistics.median(gen_rates):.2f} MB/s |",
+                  f"| Combined speed | {sum(gen_rates)/1000:.3f} GB/s |",
+                  f"| Combined bitrate | {sum(gen_rates)*8/1000:.3f} Gbps |",
+                  f"| Effective aggregate speed | {gen_total/gen_span/1e9:.3f} GB/s |",
+                  f"| Effective aggregate bitrate | {gen_total*8/gen_span/1e9:.3f} Gbps |"
+              ])
+
+          if successful:
+              total = sum(
+                  r["bytes"] for r in successful
+              )
+
+              rates = [
+                  r["mbps"] for r in successful
+              ]
+
+              times = [
+                  r["seconds"] for r in successful
+              ]
+
+              span = (
+                  max(r["end"] for r in successful)
+                  - min(r["start"] for r in successful)
+              )
+
+              aggregate = total * 8 / span / 1e6
+
+              overall_span = (
+                  max(r["end"] for r in successful)
+                  - min(r["generation_start"] for r in successful)
+              )
+
+              lines.extend([
+                  "",
+                  "## Parallel Upload Statistics",
+                  "",
+                  "| Metric | Result |",
+                  "|---|---:|",
+                  f"| Total uploaded | {total/1e9:.2f} GB |",
+                  f"| Total uploaded | {total/1e12:.3f} TB |",
+                  f"| Minimum upload time | {min(times):.2f} s |",
+                  f"| Maximum upload time | {max(times):.2f} s |",
+                  f"| Average upload time | {statistics.mean(times):.2f} s |",
+                  f"| Upload wall-clock duration | {span:.2f} s |",
+                  f"| Minimum bandwidth | {min(rates):.2f} Mbps |",
+                  f"| Maximum bandwidth | {max(rates):.2f} Mbps |",
+                  f"| Average bandwidth | {statistics.mean(rates):.2f} Mbps |",
+                  f"| Median bandwidth | {statistics.median(rates):.2f} Mbps |",
+                  f"| Combined speed | {sum(rates)/8000:.3f} GB/s |",
+                  f"| Combined bitrate | {sum(rates)/1000:.3f} Gbps |",
+                  f"| Effective aggregate speed | {aggregate/8000:.3f} GB/s |",
+                  f"| Effective aggregate bitrate | {aggregate/1000:.3f} Gbps |",
+                  f"| Generation + upload duration | {overall_span:.2f} s |",
+                  f"| End-to-end aggregate speed | {total/overall_span/1e9:.3f} GB/s |",
+                  f"| End-to-end aggregate bitrate | {total*8/overall_span/1e9:.3f} Gbps |"
+              ])
+
+          if failed:
+              lines.extend([
+                  "",
+                  "## Errors",
+                  ""
+              ])
+
+              for r in failed:
+                  lines.append(
+                      f'- Runner {r["runner"]}: {r["error"]}'
+                  )
+
           report = "\n".join(lines)
+
           print(report)
 
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
               f.write(report + "\n")
+
+          if not successful:
+              raise SystemExit("No successful uploads")
           PY
