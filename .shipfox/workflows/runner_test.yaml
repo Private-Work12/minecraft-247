@@ -1,144 +1,14 @@
-name: 10 Runner Aggregate Infrastructure Test
-
-runner: shipfox-16cpu
-
-triggers:
-  manual:
-    source: manual
-
-jobs:
-
-  runner_01: &worker
-    checkout: false
-    execution_timeout: 5m
-
-    steps:
-      - key: collect
-        name: Collect Infrastructure Details
-        run: |
-          START=$(date +%s)
-
-          HOST=$(hostname)
-          CPU=$(nproc)
-
-          MODEL=$(lscpu | grep '^Model name:' | cut -d: -f2- | xargs)
-
-          RAM=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
-
-          DISK=$(df -B1 --output=size . | tail -1 | tr -d ' ')
-
-          PRIVATE_IP=$(hostname -I | awk '{print $1}')
-
-          PUBLIC_IP=$(curl -4 -fsS --max-time 10 \
-            https://api.ipify.org || echo unavailable)
-
-          INSTANCE="unknown"
-          REGION="unknown"
-          ZONE="unknown"
-          LIFECYCLE="unknown"
-
-          BASE="http://169.254.169.254/latest"
-
-          TOKEN=$(curl -fsS --max-time 3 \
-            -X PUT "$BASE/api/token" \
-            -H "X-aws-ec2-metadata-token-ttl-seconds: 60" \
-            2>/dev/null || true)
-
-          if [ -n "$TOKEN" ]; then
-
-            metadata() {
-              curl -fsS --max-time 3 \
-                -H "X-aws-ec2-metadata-token: $TOKEN" \
-                "$BASE/meta-data/$1" \
-                2>/dev/null || echo unknown
-            }
-
-            INSTANCE=$(metadata instance-type)
-            REGION=$(metadata placement/region)
-            ZONE=$(metadata placement/availability-zone)
-            LIFECYCLE=$(metadata instance-life-cycle)
-
-          fi
-
-          echo "===== RUNNER INFORMATION ====="
-          echo "Hostname: $HOST"
-          echo "CPU: $CPU"
-          echo "CPU Model: $MODEL"
-          echo "RAM KiB: $RAM"
-          echo "Workspace Bytes: $DISK"
-          echo "Private IP: $PRIVATE_IP"
-          echo "Public IP: $PUBLIC_IP"
-          echo "Instance Type: $INSTANCE"
-          echo "Region: $REGION"
-          echo "Availability Zone: $ZONE"
-          echo "Lifecycle: $LIFECYCLE"
-
-          echo "===== NETWORK ====="
-          ip -br addr
-          ip -4 route
-
-          echo "===== STORAGE ====="
-          lsblk -o NAME,SIZE,TYPE,MODEL,MOUNTPOINTS
-
-          echo "===== CONCURRENCY HOLD ====="
-          sleep 30
-
-          END=$(date +%s)
-
-          REPORT=$(printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s' \
-            "$HOST" \
-            "$CPU" \
-            "$MODEL" \
-            "$RAM" \
-            "$DISK" \
-            "$PRIVATE_IP" \
-            "$PUBLIC_IP" \
-            "$INSTANCE" \
-            "$REGION" \
-            "$ZONE" \
-            "$LIFECYCLE" \
-            "$START,$END")
-
-          printf 'report=%s\n' "$REPORT" >> "$SHIPFOX_OUTPUT"
-
-          echo "===== COMPLETED ====="
-
-        outputs:
-          report: string
-
-        export: true
-
-  runner_02: *worker
-  runner_03: *worker
-  runner_04: *worker
-  runner_05: *worker
-  runner_06: *worker
-  runner_07: *worker
-  runner_08: *worker
-  runner_09: *worker
-  runner_10: *worker
-
-  aggregate:
-    name: Aggregate All Runner Results
-    runner: shipfox-1cpu
-    checkout: false
-    execution_timeout: 2m
-
-    needs:
-      - runner_01
-      - runner_02
-      - runner_03
-      - runner_04
-      - runner_05
-      - runner_06
-      - runner_07
-      - runner_08
-      - runner_09
-      - runner_10
-
+      - runner_32
+      - runner_33
+      - runner_34
+      - runner_35
+      - runner_36
+      - runner_37
+      - runner_38
+      - runner_39
+      - runner_40
     steps:
       - name: Generate Aggregate Report
-
         env:
           R01: ${{ jobs.runner_01.outputs.report }}
           R02: ${{ jobs.runner_02.outputs.report }}
@@ -150,198 +20,101 @@ jobs:
           R08: ${{ jobs.runner_08.outputs.report }}
           R09: ${{ jobs.runner_09.outputs.report }}
           R10: ${{ jobs.runner_10.outputs.report }}
-
+          R11: ${{ jobs.runner_11.outputs.report }}
+          R12: ${{ jobs.runner_12.outputs.report }}
+          R13: ${{ jobs.runner_13.outputs.report }}
+          R14: ${{ jobs.runner_14.outputs.report }}
+          R15: ${{ jobs.runner_15.outputs.report }}
+          R16: ${{ jobs.runner_16.outputs.report }}
+          R17: ${{ jobs.runner_17.outputs.report }}
+          R18: ${{ jobs.runner_18.outputs.report }}
+          R19: ${{ jobs.runner_19.outputs.report }}
+          R20: ${{ jobs.runner_20.outputs.report }}
+          R21: ${{ jobs.runner_21.outputs.report }}
+          R22: ${{ jobs.runner_22.outputs.report }}
+          R23: ${{ jobs.runner_23.outputs.report }}
+          R24: ${{ jobs.runner_24.outputs.report }}
+          R25: ${{ jobs.runner_25.outputs.report }}
+          R26: ${{ jobs.runner_26.outputs.report }}
+          R27: ${{ jobs.runner_27.outputs.report }}
+          R28: ${{ jobs.runner_28.outputs.report }}
+          R29: ${{ jobs.runner_29.outputs.report }}
+          R30: ${{ jobs.runner_30.outputs.report }}
+          R31: ${{ jobs.runner_31.outputs.report }}
+          R32: ${{ jobs.runner_32.outputs.report }}
+          R33: ${{ jobs.runner_33.outputs.report }}
+          R34: ${{ jobs.runner_34.outputs.report }}
+          R35: ${{ jobs.runner_35.outputs.report }}
+          R36: ${{ jobs.runner_36.outputs.report }}
+          R37: ${{ jobs.runner_37.outputs.report }}
+          R38: ${{ jobs.runner_38.outputs.report }}
+          R39: ${{ jobs.runner_39.outputs.report }}
+          R40: ${{ jobs.runner_40.outputs.report }}
         run: |
           python3 - <<'PY'
           import os
           from collections import Counter
           from datetime import datetime, timezone
-
+          
+          N = 40
           runners = []
-
-          for i in range(1, 11):
-
+          for i in range(1, N + 1):
               raw = os.environ.get(f"R{i:02}", "")
-
-              if not raw:
-                  continue
-
-              fields = raw.split("|")
-
-              if len(fields) != 12:
-                  print(f"Invalid report from runner {i}")
-                  continue
-
-              start, end = map(int, fields[11].split(","))
-
-              runners.append({
-                  "runner": i,
-                  "hostname": fields[0],
-                  "cpu": int(fields[1]),
-                  "model": fields[2],
-                  "ram_kib": int(fields[3]),
-                  "disk_bytes": int(fields[4]),
-                  "private_ip": fields[5],
-                  "public_ip": fields[6],
-                  "instance": fields[7],
-                  "region": fields[8],
-                  "zone": fields[9],
-                  "lifecycle": fields[10],
-                  "start": start,
-                  "end": end
-              })
-
+              try:
+                  host, cpu, model, ram, disk, private, public, instance, region, zone, lifecycle, times = raw.split("|")
+                  start, end = map(int, times.split(","))
+                  runners.append(dict(id=i, host=host, cpu=int(cpu), model=model, ram=int(ram), disk=int(disk), private=private, public=public, instance=instance, region=region, zone=zone, lifecycle=lifecycle, start=start, end=end))
+              except ValueError:
+                  print(f"Missing or invalid report: runner {i:02}")
           if not runners:
-              raise SystemExit("No runner reports received")
-
-          print("=" * 80)
-          print("SHIPFOX AGGREGATE INFRASTRUCTURE REPORT")
-          print("=" * 80)
-
-          total_cpu = sum(r["cpu"] for r in runners)
-
-          total_ram = sum(
-              r["ram_kib"] for r in runners
-          ) / 1048576
-
-          total_disk = sum(
-              r["disk_bytes"] for r in runners
-          ) / (1024 ** 4)
-
-          public_ips = {
-              r["public_ip"] for r in runners
-              if r["public_ip"] != "unavailable"
-          }
-
-          private_ips = {
-              r["private_ip"] for r in runners
-              if r["private_ip"]
-          }
-
-          print(f"Requested runners       : 10")
-          print(f"Successful runners      : {len(runners)}")
-          print(f"Total vCPU              : {total_cpu}")
-          print(f"Total usable RAM        : {total_ram:.2f} GiB")
-          print(f"Total workspace         : {total_disk:.2f} TiB")
-          print(f"Unique public IPv4      : {len(public_ips)}")
-          print(f"Unique private IPv4     : {len(private_ips)}")
-
-          print("\n===== CPU MODELS =====")
-          for model, count in Counter(
-              r["model"] for r in runners
-          ).items():
-              print(f"{model}: {count} runners")
-
-          print("\n===== INSTANCE TYPES =====")
-          for instance, count in Counter(
-              r["instance"] for r in runners
-          ).items():
-              print(f"{instance}: {count} runners")
-
-          print("\n===== REGIONS =====")
-          for region, count in Counter(
-              r["region"] for r in runners
-          ).items():
-              print(f"{region}: {count} runners")
-
-          print("\n===== AVAILABILITY ZONES =====")
-          for zone, count in Counter(
-              r["zone"] for r in runners
-          ).items():
-              print(f"{zone}: {count} runners")
-
-          print("\n===== INSTANCE LIFECYCLE =====")
-          for lifecycle, count in Counter(
-              r["lifecycle"] for r in runners
-          ).items():
-              print(f"{lifecycle}: {count} runners")
-
-          print("\n===== INDIVIDUAL RUNNER DETAILS =====")
-
+              raise SystemExit("No valid reports received")
+          print("===== SHIPFOX AGGREGATE INFRASTRUCTURE REPORT =====")
+          print(f"Requested runners: {N}")
+          print(f"Successful reports: {len(runners)}")
+          print(f"Total vCPU: {sum(r['cpu'] for r in runners)}")
+          print(f"Total usable RAM: {sum(r['ram'] for r in runners)/2**20:.2f} GiB")
+          print(f"Total workspace: {sum(r['disk'] for r in runners)/2**40:.2f} TiB")
+          public_ips = {r['public'] for r in runners if r['public'] not in ('', 'unavailable', 'unknown')}
+          print(f"Unique public IPv4: {len(public_ips)}")
+          print(f"Unique private IPv4: {len({r['private'] for r in runners if r['private']})}")
+          for field in ('model', 'instance', 'region', 'zone', 'lifecycle'):
+              print(f"\n===== {field.upper()} DISTRIBUTION =====")
+              for value, count in Counter(r[field] for r in runners).most_common():
+                  print(f"{value}: {count}")
+          print("\n===== INDIVIDUAL RUNNERS =====")
           for r in runners:
-
-              print("-" * 65)
-              print(f"Runner          : {r['runner']:02}")
-              print(f"Hostname        : {r['hostname']}")
-              print(f"Public IPv4     : {r['public_ip']}")
-              print(f"Private IPv4    : {r['private_ip']}")
-              print(f"Instance        : {r['instance']}")
-              print(f"Region          : {r['region']}")
-              print(f"Zone            : {r['zone']}")
-              print(f"Lifecycle       : {r['lifecycle']}")
-              print(f"CPU             : {r['cpu']}")
-              print(f"CPU Model       : {r['model']}")
-              print(f"RAM             : {r['ram_kib']/1048576:.2f} GiB")
-              print(f"Workspace       : {r['disk_bytes']/2**30:.2f} GiB")
-              print(f"Duration        : {r['end']-r['start']} seconds")
-
+              print(f"Runner {r['id']:02} | {r['host']} | {r['public']} | {r['private']} | {r['instance']} | {r['zone']} | {r['lifecycle']} | {r['model']} | {r['cpu']} vCPU | {r['ram']/2**20:.2f} GiB RAM | {r['disk']/2**30:.2f} GiB workspace | {r['end']-r['start']}s")
           print("\n===== PUBLIC IPv4 LIST =====")
-
           for ip in sorted(public_ips):
               print(ip)
-
-          print("\n===== CONCURRENCY ANALYSIS =====")
-
           events = []
-
           for r in runners:
-              events.append((r["start"], 1, r["cpu"], r["ram_kib"]))
-              events.append((r["end"], -1, -r["cpu"], -r["ram_kib"]))
-
-          events.sort(key=lambda x: (x[0], x[1]))
-
-          active = 0
-          active_cpu = 0
-          active_ram = 0
-
-          peak = 0
-          peak_cpu = 0
-          peak_ram = 0
-
-          for timestamp, change, cpu, ram in events:
-
-              active += change
-              active_cpu += cpu
-              active_ram += ram
-
-              peak = max(peak, active)
-              peak_cpu = max(peak_cpu, active_cpu)
-              peak_ram = max(peak_ram, active_ram)
-
-          first_start = min(r["start"] for r in runners)
-          last_start = max(r["start"] for r in runners)
-          last_end = max(r["end"] for r in runners)
-
-          print(f"Peak concurrent runners : {peak}/10")
-          print(f"Peak concurrent vCPU    : {peak_cpu}")
-          print(f"Peak concurrent RAM     : {peak_ram/1048576:.2f} GiB")
-          print(f"Runner start spread     : {last_start-first_start}s")
-          print(f"Total execution window  : {last_end-first_start}s")
-
-          print("\n===== RUNNER TIMELINE =====")
-
-          for r in sorted(runners, key=lambda x: x["start"]):
-
-              start = datetime.fromtimestamp(
-                  r["start"], timezone.utc
-              ).strftime("%H:%M:%S")
-
-              end = datetime.fromtimestamp(
-                  r["end"], timezone.utc
-              ).strftime("%H:%M:%S")
-
-              print(
-                  f"Runner {r['runner']:02}: "
-                  f"{start} -> {end} UTC"
-              )
-
-          print("\n===== ESTIMATED COMPUTE COST =====")
-
-          estimated = len(runners) * 0.048
-
-          print(f"Worker cost for one billed minute each: ${estimated:.3f}")
-          print("Actual billing may differ.")
-          print("Aggregation runner excluded.")
-
-          print("\n===== TEST COMPLETED =====")
+              events.extend([(r['start'],1,r['cpu'],r['ram']), (r['end'],-1,-r['cpu'],-r['ram'])])
+          active = cpu = ram = peak = peak_cpu = peak_ram = 0
+          for t, delta, dc, dr in sorted(events):
+              active += delta
+              cpu += dc
+              ram += dr
+              peak = max(peak,active)
+              peak_cpu = max(peak_cpu,cpu)
+              peak_ram = max(peak_ram,ram)
+          first = min(r['start'] for r in runners)
+          last = max(r['end'] for r in runners)
+          window = last-first
+          print("\n===== CONCURRENCY ANALYSIS =====")
+          print(f"Peak concurrent runners: {peak}/{N}")
+          print(f"Peak concurrent vCPU: {peak_cpu}")
+          print(f"Peak concurrent RAM: {peak_ram/2**20:.2f} GiB")
+          print(f"Runner start spread: {max(r['start'] for r in runners)-first}s")
+          print(f"Total execution window: {window}s")
+          print(f"All-reported-runner overlap: {max(0,min(r['end'] for r in runners)-max(r['start'] for r in runners))}s")
+          if window:
+              print(f"Average concurrency: {sum(r['end']-r['start'] for r in runners)/window:.3f}")
+          print("\n===== RUNNER TIMELINE (UTC) =====")
+          for r in sorted(runners,key=lambda r:r['start']):
+              start,end = [datetime.fromtimestamp(r[k],timezone.utc).isoformat() for k in ('start','end')]
+              print(f"Runner {r['id']:02}: {start} -> {end}")
+          print(f"\nEstimated worker cost at one billed minute each: ${len(runners)*0.048:.3f}")
+          print("Actual billing may differ; aggregation runner excluded.")
+          print("===== TEST COMPLETED =====")
           PY
