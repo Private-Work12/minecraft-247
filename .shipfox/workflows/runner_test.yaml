@@ -1,4 +1,4 @@
-name: 16 CPU Runner Test
+name: 16 CPU Runner Full Diagnostics
 
 runner: shipfox-16cpu
 
@@ -12,7 +12,7 @@ jobs:
     checkout: false
 
     steps:
-      - name: System and Network Information
+      - name: System Information
         run: |
           echo "===== HOSTNAME ====="
           hostname
@@ -21,28 +21,70 @@ jobs:
           cat /etc/os-release
           uname -a
 
+          echo "===== UPTIME ====="
+          uptime
+
+          echo "===== CURRENT USER ====="
+          id
+
           echo "===== CPU ====="
           lscpu
           nproc
 
+          echo "===== CPU FREQUENCY ====="
+          grep "cpu MHz" /proc/cpuinfo || true
+
           echo "===== MEMORY ====="
           free -h
-
-          echo "===== STORAGE ====="
-          df -h
-          lsblk
+          cat /proc/meminfo
 
           echo "===== VIRTUALIZATION ====="
           systemd-detect-virt || true
 
+          echo "===== PCI DEVICES ====="
+          lspci || true
+
+          echo "===== CGROUP LIMITS ====="
+          cat /sys/fs/cgroup/cpu.max 2>/dev/null || true
+          cat /sys/fs/cgroup/memory.max 2>/dev/null || true
+
+      - name: Storage Information
+        run: |
+          echo "===== FILESYSTEMS ====="
+          df -hT
+
+          echo "===== BLOCK DEVICES ====="
+          lsblk -o NAME,SIZE,TYPE,FSTYPE,MODEL,ROTA,MOUNTPOINTS
+
+          echo "===== NVME DEVICES ====="
+          nvme list 2>/dev/null || true
+
+          echo "===== DISK STATISTICS ====="
+          cat /proc/diskstats
+
+          echo "===== WORKSPACE ====="
+          pwd
+          df -h .
+
+      - name: Network Information
+        run: |
           echo "===== NETWORK INTERFACES ====="
           ip -br addr
+          ip -s link
 
           echo "===== IPV4 ROUTES ====="
           ip -4 route
 
           echo "===== IPV6 ROUTES ====="
           ip -6 route
+
+          echo "===== DNS ====="
+          cat /etc/resolv.conf
+
+          echo "===== NETWORK DRIVER ====="
+          IFACE=$(ip -4 route show default | awk 'NR==1 {print $5}')
+          ethtool -i "$IFACE" || true
+          ethtool "$IFACE" || true
 
           echo "===== PUBLIC IPV4 ====="
           curl -4 -sS --max-time 10 https://api.ipify.org || true
@@ -56,21 +98,78 @@ jobs:
           curl -sS --max-time 10 https://ipinfo.io/json || true
           echo
 
-      - name: AWS Instance Type
-        run: |
-          echo "===== AWS INSTANCE TYPE ====="
+          echo "===== TCP CONFIGURATION ====="
+          sysctl net.ipv4.tcp_congestion_control || true
+          sysctl net.ipv4.tcp_available_congestion_control || true
+          sysctl net.core.default_qdisc || true
+          sysctl net.core.rmem_max || true
+          sysctl net.core.wmem_max || true
 
-          TOKEN=$(curl -fsS --max-time 3 -X PUT \
-            http://169.254.169.254/latest/api/token \
-            -H "X-aws-ec2-metadata-token-ttl-seconds: 60") || {
+      - name: AWS EC2 Metadata
+        run: |
+          BASE="http://169.254.169.254/latest"
+
+          echo "===== IMDSv2 AVAILABILITY ====="
+
+          TOKEN=$(curl --noproxy '*' -fsS --max-time 3 \
+            -X PUT "$BASE/api/token" \
+            -H "X-aws-ec2-metadata-token-ttl-seconds: 120") || {
               echo "IMDSv2 unavailable or blocked"
               exit 0
             }
 
-          curl -fsS --max-time 3 \
+          echo "IMDSv2 accessible"
+
+          get_meta() {
+            printf "\n===== %s =====\n" "$1"
+
+            curl --noproxy '*' -fsS --max-time 3 \
+              -H "X-aws-ec2-metadata-token: $TOKEN" \
+              "$BASE/meta-data/$1" || echo "Unavailable"
+
+            echo
+          }
+
+          echo "===== AVAILABLE METADATA CATEGORIES ====="
+
+          curl --noproxy '*' -fsS --max-time 3 \
             -H "X-aws-ec2-metadata-token: $TOKEN" \
-            http://169.254.169.254/latest/meta-data/instance-type || true
+            "$BASE/meta-data/" || true
+
           echo
+
+          for FIELD in \
+            instance-type \
+            ami-id \
+            ami-launch-index \
+            architecture \
+            hostname \
+            local-hostname \
+            local-ipv4 \
+            public-hostname \
+            public-ipv4 \
+            ipv6 \
+            placement/region \
+            placement/availability-zone \
+            placement/availability-zone-id \
+            placement/partition-number \
+            instance-life-cycle \
+            virtualization-type \
+            services/domain \
+            services/partition \
+            hibernation/configured
+          do
+            get_meta "$FIELD"
+          done
+
+          echo "===== BLOCK DEVICE MAPPING ====="
+
+          get_meta "block-device-mapping/"
+
+          for DEVICE in ami root ebs0 ebs1 ephemeral0 swap
+          do
+            get_meta "block-device-mapping/$DEVICE"
+          done
 
           echo "===== TEST COMPLETED ====="
           exit 0
