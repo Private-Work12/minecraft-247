@@ -1,0 +1,60 @@
+name: 16 CPU Runner Test
+
+runner: shipfox-16cpu
+
+triggers:
+  manual:
+    source: manual
+
+jobs:
+  system-test:
+    execution_timeout: 5m
+    checkout: false
+
+    steps:
+      - name: System and Network Information
+        run: |
+          echo "===== HOSTNAME ====="
+          hostname
+
+          echo "===== OPERATING SYSTEM ====="
+          cat /etc/os-release
+          uname -a
+
+          echo "===== CPU ====="
+          lscpu
+          nproc
+
+          echo "===== MEMORY ====="
+          free -h
+
+          echo "===== STORAGE ====="
+          df -h
+          lsblk
+
+          echo "===== VIRTUALIZATION ====="
+          systemd-detect-virt || true
+
+          echo "===== NETWORK INTERFACES ====="
+          ip -br addr
+
+          echo "===== IPV4 ROUTES ====="
+          ip -4 route
+
+          echo "===== IPV6 ROUTES ====="
+          ip -6 route
+
+          echo "===== PUBLIC IPV4 ====="
+          curl -4 -sS --max-time 10 https://api.ipify.org || true
+          echo
+
+          echo "===== PUBLIC IPV6 ====="
+          curl -6 -sS --max-time 10 https://api64.ipify.org || true
+          echo
+
+          echo "===== ISP AND LOCATION ====="
+          curl -sS --max-time 10 https://ipinfo.io/json || true
+          echo
+
+          echo "===== TEST COMPLETED ====="
+          exit 0
