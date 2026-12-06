@@ -1,4 +1,4 @@
-name: 16 CPU Runner Full Diagnostics
+name: 10 Runner Aggregate Infrastructure Test
 
 runner: shipfox-16cpu
 
@@ -7,169 +7,341 @@ triggers:
     source: manual
 
 jobs:
-  system-test:
-    execution_timeout: 5m
+
+  runner_01: &worker
     checkout: false
+    execution_timeout: 5m
 
     steps:
-      - name: System Information
+      - key: collect
+        name: Collect Infrastructure Details
         run: |
-          echo "===== HOSTNAME ====="
-          hostname
+          START=$(date +%s)
 
-          echo "===== OPERATING SYSTEM ====="
-          cat /etc/os-release
-          uname -a
+          HOST=$(hostname)
+          CPU=$(nproc)
 
-          echo "===== UPTIME ====="
-          uptime
+          MODEL=$(lscpu | grep '^Model name:' | cut -d: -f2- | xargs)
 
-          echo "===== CURRENT USER ====="
-          id
+          RAM=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
 
-          echo "===== CPU ====="
-          lscpu
-          nproc
+          DISK=$(df -B1 --output=size . | tail -1 | tr -d ' ')
 
-          echo "===== CPU FREQUENCY ====="
-          grep "cpu MHz" /proc/cpuinfo || true
+          PRIVATE_IP=$(hostname -I | awk '{print $1}')
 
-          echo "===== MEMORY ====="
-          free -h
-          cat /proc/meminfo
+          PUBLIC_IP=$(curl -4 -fsS --max-time 10 \
+            https://api.ipify.org || echo unavailable)
 
-          echo "===== VIRTUALIZATION ====="
-          systemd-detect-virt || true
+          INSTANCE="unknown"
+          REGION="unknown"
+          ZONE="unknown"
+          LIFECYCLE="unknown"
 
-          echo "===== PCI DEVICES ====="
-          lspci || true
-
-          echo "===== CGROUP LIMITS ====="
-          cat /sys/fs/cgroup/cpu.max 2>/dev/null || true
-          cat /sys/fs/cgroup/memory.max 2>/dev/null || true
-
-      - name: Storage Information
-        run: |
-          echo "===== FILESYSTEMS ====="
-          df -hT
-
-          echo "===== BLOCK DEVICES ====="
-          lsblk -o NAME,SIZE,TYPE,FSTYPE,MODEL,ROTA,MOUNTPOINTS
-
-          echo "===== NVME DEVICES ====="
-          nvme list 2>/dev/null || true
-
-          echo "===== DISK STATISTICS ====="
-          cat /proc/diskstats
-
-          echo "===== WORKSPACE ====="
-          pwd
-          df -h .
-
-      - name: Network Information
-        run: |
-          echo "===== NETWORK INTERFACES ====="
-          ip -br addr
-          ip -s link
-
-          echo "===== IPV4 ROUTES ====="
-          ip -4 route
-
-          echo "===== IPV6 ROUTES ====="
-          ip -6 route
-
-          echo "===== DNS ====="
-          cat /etc/resolv.conf
-
-          echo "===== NETWORK DRIVER ====="
-          IFACE=$(ip -4 route show default | awk 'NR==1 {print $5}')
-          ethtool -i "$IFACE" || true
-          ethtool "$IFACE" || true
-
-          echo "===== PUBLIC IPV4 ====="
-          curl -4 -sS --max-time 10 https://api.ipify.org || true
-          echo
-
-          echo "===== PUBLIC IPV6 ====="
-          curl -6 -sS --max-time 10 https://api64.ipify.org || true
-          echo
-
-          echo "===== ISP AND LOCATION ====="
-          curl -sS --max-time 10 https://ipinfo.io/json || true
-          echo
-
-          echo "===== TCP CONFIGURATION ====="
-          sysctl net.ipv4.tcp_congestion_control || true
-          sysctl net.ipv4.tcp_available_congestion_control || true
-          sysctl net.core.default_qdisc || true
-          sysctl net.core.rmem_max || true
-          sysctl net.core.wmem_max || true
-
-      - name: AWS EC2 Metadata
-        run: |
           BASE="http://169.254.169.254/latest"
 
-          echo "===== IMDSv2 AVAILABILITY ====="
-
-          TOKEN=$(curl --noproxy '*' -fsS --max-time 3 \
+          TOKEN=$(curl -fsS --max-time 3 \
             -X PUT "$BASE/api/token" \
-            -H "X-aws-ec2-metadata-token-ttl-seconds: 120") || {
-              echo "IMDSv2 unavailable or blocked"
-              exit 0
+            -H "X-aws-ec2-metadata-token-ttl-seconds: 60" \
+            2>/dev/null || true)
+
+          if [ -n "$TOKEN" ]; then
+
+            metadata() {
+              curl -fsS --max-time 3 \
+                -H "X-aws-ec2-metadata-token: $TOKEN" \
+                "$BASE/meta-data/$1" \
+                2>/dev/null || echo unknown
             }
 
-          echo "IMDSv2 accessible"
+            INSTANCE=$(metadata instance-type)
+            REGION=$(metadata placement/region)
+            ZONE=$(metadata placement/availability-zone)
+            LIFECYCLE=$(metadata instance-life-cycle)
 
-          get_meta() {
-            printf "\n===== %s =====\n" "$1"
+          fi
 
-            curl --noproxy '*' -fsS --max-time 3 \
-              -H "X-aws-ec2-metadata-token: $TOKEN" \
-              "$BASE/meta-data/$1" || echo "Unavailable"
+          echo "===== RUNNER INFORMATION ====="
+          echo "Hostname: $HOST"
+          echo "CPU: $CPU"
+          echo "CPU Model: $MODEL"
+          echo "RAM KiB: $RAM"
+          echo "Workspace Bytes: $DISK"
+          echo "Private IP: $PRIVATE_IP"
+          echo "Public IP: $PUBLIC_IP"
+          echo "Instance Type: $INSTANCE"
+          echo "Region: $REGION"
+          echo "Availability Zone: $ZONE"
+          echo "Lifecycle: $LIFECYCLE"
 
-            echo
+          echo "===== NETWORK ====="
+          ip -br addr
+          ip -4 route
+
+          echo "===== STORAGE ====="
+          lsblk -o NAME,SIZE,TYPE,MODEL,MOUNTPOINTS
+
+          echo "===== CONCURRENCY HOLD ====="
+          sleep 30
+
+          END=$(date +%s)
+
+          REPORT=$(printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s' \
+            "$HOST" \
+            "$CPU" \
+            "$MODEL" \
+            "$RAM" \
+            "$DISK" \
+            "$PRIVATE_IP" \
+            "$PUBLIC_IP" \
+            "$INSTANCE" \
+            "$REGION" \
+            "$ZONE" \
+            "$LIFECYCLE" \
+            "$START,$END")
+
+          printf 'report=%s\n' "$REPORT" >> "$SHIPFOX_OUTPUT"
+
+          echo "===== COMPLETED ====="
+
+        outputs:
+          report: string
+
+        export: true
+
+  runner_02: *worker
+  runner_03: *worker
+  runner_04: *worker
+  runner_05: *worker
+  runner_06: *worker
+  runner_07: *worker
+  runner_08: *worker
+  runner_09: *worker
+  runner_10: *worker
+
+  aggregate:
+    name: Aggregate All Runner Results
+    runner: shipfox-1cpu
+    checkout: false
+    execution_timeout: 2m
+
+    needs:
+      - runner_01
+      - runner_02
+      - runner_03
+      - runner_04
+      - runner_05
+      - runner_06
+      - runner_07
+      - runner_08
+      - runner_09
+      - runner_10
+
+    steps:
+      - name: Generate Aggregate Report
+
+        env:
+          R01: ${{ jobs.runner_01.outputs.report }}
+          R02: ${{ jobs.runner_02.outputs.report }}
+          R03: ${{ jobs.runner_03.outputs.report }}
+          R04: ${{ jobs.runner_04.outputs.report }}
+          R05: ${{ jobs.runner_05.outputs.report }}
+          R06: ${{ jobs.runner_06.outputs.report }}
+          R07: ${{ jobs.runner_07.outputs.report }}
+          R08: ${{ jobs.runner_08.outputs.report }}
+          R09: ${{ jobs.runner_09.outputs.report }}
+          R10: ${{ jobs.runner_10.outputs.report }}
+
+        run: |
+          python3 - <<'PY'
+          import os
+          from collections import Counter
+          from datetime import datetime, timezone
+
+          runners = []
+
+          for i in range(1, 11):
+
+              raw = os.environ.get(f"R{i:02}", "")
+
+              if not raw:
+                  continue
+
+              fields = raw.split("|")
+
+              if len(fields) != 12:
+                  print(f"Invalid report from runner {i}")
+                  continue
+
+              start, end = map(int, fields[11].split(","))
+
+              runners.append({
+                  "runner": i,
+                  "hostname": fields[0],
+                  "cpu": int(fields[1]),
+                  "model": fields[2],
+                  "ram_kib": int(fields[3]),
+                  "disk_bytes": int(fields[4]),
+                  "private_ip": fields[5],
+                  "public_ip": fields[6],
+                  "instance": fields[7],
+                  "region": fields[8],
+                  "zone": fields[9],
+                  "lifecycle": fields[10],
+                  "start": start,
+                  "end": end
+              })
+
+          if not runners:
+              raise SystemExit("No runner reports received")
+
+          print("=" * 80)
+          print("SHIPFOX AGGREGATE INFRASTRUCTURE REPORT")
+          print("=" * 80)
+
+          total_cpu = sum(r["cpu"] for r in runners)
+
+          total_ram = sum(
+              r["ram_kib"] for r in runners
+          ) / 1048576
+
+          total_disk = sum(
+              r["disk_bytes"] for r in runners
+          ) / (1024 ** 4)
+
+          public_ips = {
+              r["public_ip"] for r in runners
+              if r["public_ip"] != "unavailable"
           }
 
-          echo "===== AVAILABLE METADATA CATEGORIES ====="
+          private_ips = {
+              r["private_ip"] for r in runners
+              if r["private_ip"]
+          }
 
-          curl --noproxy '*' -fsS --max-time 3 \
-            -H "X-aws-ec2-metadata-token: $TOKEN" \
-            "$BASE/meta-data/" || true
+          print(f"Requested runners       : 10")
+          print(f"Successful runners      : {len(runners)}")
+          print(f"Total vCPU              : {total_cpu}")
+          print(f"Total usable RAM        : {total_ram:.2f} GiB")
+          print(f"Total workspace         : {total_disk:.2f} TiB")
+          print(f"Unique public IPv4      : {len(public_ips)}")
+          print(f"Unique private IPv4     : {len(private_ips)}")
 
-          echo
+          print("\n===== CPU MODELS =====")
+          for model, count in Counter(
+              r["model"] for r in runners
+          ).items():
+              print(f"{model}: {count} runners")
 
-          for FIELD in \
-            instance-type \
-            ami-id \
-            ami-launch-index \
-            architecture \
-            hostname \
-            local-hostname \
-            local-ipv4 \
-            public-hostname \
-            public-ipv4 \
-            ipv6 \
-            placement/region \
-            placement/availability-zone \
-            placement/availability-zone-id \
-            placement/partition-number \
-            instance-life-cycle \
-            virtualization-type \
-            services/domain \
-            services/partition \
-            hibernation/configured
-          do
-            get_meta "$FIELD"
-          done
+          print("\n===== INSTANCE TYPES =====")
+          for instance, count in Counter(
+              r["instance"] for r in runners
+          ).items():
+              print(f"{instance}: {count} runners")
 
-          echo "===== BLOCK DEVICE MAPPING ====="
+          print("\n===== REGIONS =====")
+          for region, count in Counter(
+              r["region"] for r in runners
+          ).items():
+              print(f"{region}: {count} runners")
 
-          get_meta "block-device-mapping/"
+          print("\n===== AVAILABILITY ZONES =====")
+          for zone, count in Counter(
+              r["zone"] for r in runners
+          ).items():
+              print(f"{zone}: {count} runners")
 
-          for DEVICE in ami root ebs0 ebs1 ephemeral0 swap
-          do
-            get_meta "block-device-mapping/$DEVICE"
-          done
+          print("\n===== INSTANCE LIFECYCLE =====")
+          for lifecycle, count in Counter(
+              r["lifecycle"] for r in runners
+          ).items():
+              print(f"{lifecycle}: {count} runners")
 
-          echo "===== TEST COMPLETED ====="
-          exit 0
+          print("\n===== INDIVIDUAL RUNNER DETAILS =====")
+
+          for r in runners:
+
+              print("-" * 65)
+              print(f"Runner          : {r['runner']:02}")
+              print(f"Hostname        : {r['hostname']}")
+              print(f"Public IPv4     : {r['public_ip']}")
+              print(f"Private IPv4    : {r['private_ip']}")
+              print(f"Instance        : {r['instance']}")
+              print(f"Region          : {r['region']}")
+              print(f"Zone            : {r['zone']}")
+              print(f"Lifecycle       : {r['lifecycle']}")
+              print(f"CPU             : {r['cpu']}")
+              print(f"CPU Model       : {r['model']}")
+              print(f"RAM             : {r['ram_kib']/1048576:.2f} GiB")
+              print(f"Workspace       : {r['disk_bytes']/2**30:.2f} GiB")
+              print(f"Duration        : {r['end']-r['start']} seconds")
+
+          print("\n===== PUBLIC IPv4 LIST =====")
+
+          for ip in sorted(public_ips):
+              print(ip)
+
+          print("\n===== CONCURRENCY ANALYSIS =====")
+
+          events = []
+
+          for r in runners:
+              events.append((r["start"], 1, r["cpu"], r["ram_kib"]))
+              events.append((r["end"], -1, -r["cpu"], -r["ram_kib"]))
+
+          events.sort(key=lambda x: (x[0], x[1]))
+
+          active = 0
+          active_cpu = 0
+          active_ram = 0
+
+          peak = 0
+          peak_cpu = 0
+          peak_ram = 0
+
+          for timestamp, change, cpu, ram in events:
+
+              active += change
+              active_cpu += cpu
+              active_ram += ram
+
+              peak = max(peak, active)
+              peak_cpu = max(peak_cpu, active_cpu)
+              peak_ram = max(peak_ram, active_ram)
+
+          first_start = min(r["start"] for r in runners)
+          last_start = max(r["start"] for r in runners)
+          last_end = max(r["end"] for r in runners)
+
+          print(f"Peak concurrent runners : {peak}/10")
+          print(f"Peak concurrent vCPU    : {peak_cpu}")
+          print(f"Peak concurrent RAM     : {peak_ram/1048576:.2f} GiB")
+          print(f"Runner start spread     : {last_start-first_start}s")
+          print(f"Total execution window  : {last_end-first_start}s")
+
+          print("\n===== RUNNER TIMELINE =====")
+
+          for r in sorted(runners, key=lambda x: x["start"]):
+
+              start = datetime.fromtimestamp(
+                  r["start"], timezone.utc
+              ).strftime("%H:%M:%S")
+
+              end = datetime.fromtimestamp(
+                  r["end"], timezone.utc
+              ).strftime("%H:%M:%S")
+
+              print(
+                  f"Runner {r['runner']:02}: "
+                  f"{start} -> {end} UTC"
+              )
+
+          print("\n===== ESTIMATED COMPUTE COST =====")
+
+          estimated = len(runners) * 0.048
+
+          print(f"Worker cost for one billed minute each: ${estimated:.3f}")
+          print("Actual billing may differ.")
+          print("Aggregation runner excluded.")
+
+          print("\n===== TEST COMPLETED =====")
+          PY
