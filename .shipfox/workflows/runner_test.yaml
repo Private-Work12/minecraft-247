@@ -1,6 +1,6 @@
-name: 40 Runner Aggregate Infrastructure Test
+name: 100 Runner Aggregate Infrastructure Test
 
-runner: shipfox-16cpu
+runner: shipfox-8cpu
 
 triggers:
   manual:
@@ -137,6 +137,66 @@ jobs:
   runner_38: *worker
   runner_39: *worker
   runner_40: *worker
+  runner_41: *worker
+  runner_42: *worker
+  runner_43: *worker
+  runner_44: *worker
+  runner_45: *worker
+  runner_46: *worker
+  runner_47: *worker
+  runner_48: *worker
+  runner_49: *worker
+  runner_50: *worker
+  runner_51: *worker
+  runner_52: *worker
+  runner_53: *worker
+  runner_54: *worker
+  runner_55: *worker
+  runner_56: *worker
+  runner_57: *worker
+  runner_58: *worker
+  runner_59: *worker
+  runner_60: *worker
+  runner_61: *worker
+  runner_62: *worker
+  runner_63: *worker
+  runner_64: *worker
+  runner_65: *worker
+  runner_66: *worker
+  runner_67: *worker
+  runner_68: *worker
+  runner_69: *worker
+  runner_70: *worker
+  runner_71: *worker
+  runner_72: *worker
+  runner_73: *worker
+  runner_74: *worker
+  runner_75: *worker
+  runner_76: *worker
+  runner_77: *worker
+  runner_78: *worker
+  runner_79: *worker
+  runner_80: *worker
+  runner_81: *worker
+  runner_82: *worker
+  runner_83: *worker
+  runner_84: *worker
+  runner_85: *worker
+  runner_86: *worker
+  runner_87: *worker
+  runner_88: *worker
+  runner_89: *worker
+  runner_90: *worker
+  runner_91: *worker
+  runner_92: *worker
+  runner_93: *worker
+  runner_94: *worker
+  runner_95: *worker
+  runner_96: *worker
+  runner_97: *worker
+  runner_98: *worker
+  runner_99: *worker
+  runner_100: *worker
 
   aggregate:
     name: Aggregate All Runner Results
@@ -184,6 +244,66 @@ jobs:
       - runner_38
       - runner_39
       - runner_40
+      - runner_41
+      - runner_42
+      - runner_43
+      - runner_44
+      - runner_45
+      - runner_46
+      - runner_47
+      - runner_48
+      - runner_49
+      - runner_50
+      - runner_51
+      - runner_52
+      - runner_53
+      - runner_54
+      - runner_55
+      - runner_56
+      - runner_57
+      - runner_58
+      - runner_59
+      - runner_60
+      - runner_61
+      - runner_62
+      - runner_63
+      - runner_64
+      - runner_65
+      - runner_66
+      - runner_67
+      - runner_68
+      - runner_69
+      - runner_70
+      - runner_71
+      - runner_72
+      - runner_73
+      - runner_74
+      - runner_75
+      - runner_76
+      - runner_77
+      - runner_78
+      - runner_79
+      - runner_80
+      - runner_81
+      - runner_82
+      - runner_83
+      - runner_84
+      - runner_85
+      - runner_86
+      - runner_87
+      - runner_88
+      - runner_89
+      - runner_90
+      - runner_91
+      - runner_92
+      - runner_93
+      - runner_94
+      - runner_95
+      - runner_96
+      - runner_97
+      - runner_98
+      - runner_99
+      - runner_100
     steps:
       - name: Generate Aggregate Report
         env:
@@ -227,14 +347,74 @@ jobs:
           R38: ${{ jobs.runner_38.outputs.report }}
           R39: ${{ jobs.runner_39.outputs.report }}
           R40: ${{ jobs.runner_40.outputs.report }}
+          R41: ${{ jobs.runner_41.outputs.report }}
+          R42: ${{ jobs.runner_42.outputs.report }}
+          R43: ${{ jobs.runner_43.outputs.report }}
+          R44: ${{ jobs.runner_44.outputs.report }}
+          R45: ${{ jobs.runner_45.outputs.report }}
+          R46: ${{ jobs.runner_46.outputs.report }}
+          R47: ${{ jobs.runner_47.outputs.report }}
+          R48: ${{ jobs.runner_48.outputs.report }}
+          R49: ${{ jobs.runner_49.outputs.report }}
+          R50: ${{ jobs.runner_50.outputs.report }}
+          R51: ${{ jobs.runner_51.outputs.report }}
+          R52: ${{ jobs.runner_52.outputs.report }}
+          R53: ${{ jobs.runner_53.outputs.report }}
+          R54: ${{ jobs.runner_54.outputs.report }}
+          R55: ${{ jobs.runner_55.outputs.report }}
+          R56: ${{ jobs.runner_56.outputs.report }}
+          R57: ${{ jobs.runner_57.outputs.report }}
+          R58: ${{ jobs.runner_58.outputs.report }}
+          R59: ${{ jobs.runner_59.outputs.report }}
+          R60: ${{ jobs.runner_60.outputs.report }}
+          R61: ${{ jobs.runner_61.outputs.report }}
+          R62: ${{ jobs.runner_62.outputs.report }}
+          R63: ${{ jobs.runner_63.outputs.report }}
+          R64: ${{ jobs.runner_64.outputs.report }}
+          R65: ${{ jobs.runner_65.outputs.report }}
+          R66: ${{ jobs.runner_66.outputs.report }}
+          R67: ${{ jobs.runner_67.outputs.report }}
+          R68: ${{ jobs.runner_68.outputs.report }}
+          R69: ${{ jobs.runner_69.outputs.report }}
+          R70: ${{ jobs.runner_70.outputs.report }}
+          R71: ${{ jobs.runner_71.outputs.report }}
+          R72: ${{ jobs.runner_72.outputs.report }}
+          R73: ${{ jobs.runner_73.outputs.report }}
+          R74: ${{ jobs.runner_74.outputs.report }}
+          R75: ${{ jobs.runner_75.outputs.report }}
+          R76: ${{ jobs.runner_76.outputs.report }}
+          R77: ${{ jobs.runner_77.outputs.report }}
+          R78: ${{ jobs.runner_78.outputs.report }}
+          R79: ${{ jobs.runner_79.outputs.report }}
+          R80: ${{ jobs.runner_80.outputs.report }}
+          R81: ${{ jobs.runner_81.outputs.report }}
+          R82: ${{ jobs.runner_82.outputs.report }}
+          R83: ${{ jobs.runner_83.outputs.report }}
+          R84: ${{ jobs.runner_84.outputs.report }}
+          R85: ${{ jobs.runner_85.outputs.report }}
+          R86: ${{ jobs.runner_86.outputs.report }}
+          R87: ${{ jobs.runner_87.outputs.report }}
+          R88: ${{ jobs.runner_88.outputs.report }}
+          R89: ${{ jobs.runner_89.outputs.report }}
+          R90: ${{ jobs.runner_90.outputs.report }}
+          R91: ${{ jobs.runner_91.outputs.report }}
+          R92: ${{ jobs.runner_92.outputs.report }}
+          R93: ${{ jobs.runner_93.outputs.report }}
+          R94: ${{ jobs.runner_94.outputs.report }}
+          R95: ${{ jobs.runner_95.outputs.report }}
+          R96: ${{ jobs.runner_96.outputs.report }}
+          R97: ${{ jobs.runner_97.outputs.report }}
+          R98: ${{ jobs.runner_98.outputs.report }}
+          R99: ${{ jobs.runner_99.outputs.report }}
+          R100: ${{ jobs.runner_100.outputs.report }}
         run: |
           python3 - <<'PY'
           import os
           from collections import Counter
           from datetime import datetime, timezone
 
-          N = 40
-          PRICE = 0.048
+          N = 100
+          PRICE = 0.024
 
           runners = []
 
