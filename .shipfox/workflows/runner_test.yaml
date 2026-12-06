@@ -56,15 +56,21 @@ jobs:
           curl -sS --max-time 10 https://ipinfo.io/json || true
           echo
 
-          echo "===== TEST COMPLETED ====="
-          exit 0
-        - name: AWS Instance Type
+      - name: AWS Instance Type
         run: |
+          echo "===== AWS INSTANCE TYPE ====="
+
           TOKEN=$(curl -fsS --max-time 3 -X PUT \
             http://169.254.169.254/latest/api/token \
-            -H "X-aws-ec2-metadata-token-ttl-seconds: 60") || exit 0
+            -H "X-aws-ec2-metadata-token-ttl-seconds: 60") || {
+              echo "IMDSv2 unavailable or blocked"
+              exit 0
+            }
 
           curl -fsS --max-time 3 \
             -H "X-aws-ec2-metadata-token: $TOKEN" \
-            http://169.254.169.254/latest/meta-data/instance-type
+            http://169.254.169.254/latest/meta-data/instance-type || true
           echo
+
+          echo "===== TEST COMPLETED ====="
+          exit 0
