@@ -1,41 +1,206 @@
-name: Namespace CLI Artifact Test
+name: Namespace 8 Runner CLI Artifact Benchmark
 
 on:
   workflow_dispatch:
 
 jobs:
   upload:
+    name: Runner ${{ matrix.runner }}
     runs-on: namespace-profile-2x4
-    timeout-minutes: 10
+    timeout-minutes: 15
+
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        runner: [1, 2, 3, 4, 5, 6, 7, 8]
 
     steps:
       - name: Setup Namespace CLI
         uses: namespacelabs/nscloud-setup@v0
 
-      - name: Check CLI
-        run: |
-          nsc version
-          nsc artifact upload --help
-
       - name: Generate 1GB Random File
-        run: |
-          dd if=/dev/urandom of=artifact.bin bs=10000000 count=100 status=progress
-
-      - name: Upload Artifact Using CLI
         run: |
           START=$(date +%s%N)
 
-          nsc artifact upload artifact.bin "benchmarks/artifact-${GITHUB_RUN_ID}.bin"
+          dd if=/dev/urandom of=artifact.bin \
+            bs=10000000 count=100 status=progress
 
           END=$(date +%s%N)
 
-          python3 - "$START" "$END" <<'PY'
-          import sys
+          echo "GEN_START=$START" >> "$GITHUB_ENV"
+          echo "GEN_END=$END" >> "$GITHUB_ENV"
 
-          elapsed = (int(sys.argv[2]) - int(sys.argv[1])) / 1e9
+      - name: Upload Artifact Using CLI
+        env:
+          RUNNER_ID: ${{ matrix.runner }}
+        run: |
+          START=$(date +%s%N)
 
-          print(f"File size: 1 GB")
-          print(f"Duration: {elapsed:.2f} seconds")
-          print(f"Throughput: {1000/elapsed:.2f} MB/s")
-          print(f"Bandwidth: {8000/elapsed:.2f} Mbps")
+          nsc artifact upload artifact.bin \
+            "benchmarks/${GITHUB_RUN_ID}/${GITHUB_RUN_ATTEMPT}/runner-${RUNNER_ID}.bin"
+
+          END=$(date +%s%N)
+
+          echo "UPLOAD_START=$START" >> "$GITHUB_ENV"
+          echo "UPLOAD_END=$END" >> "$GITHUB_ENV"
+
+      - name: Generate Runner Report
+        env:
+          RUNNER_ID: ${{ matrix.runner }}
+        run: |
+          mkdir -p reports
+
+          python3 - <<'PY'
+          import os
+          import json
+
+          size = os.path.getsize("artifact.bin")
+          runner = int(os.environ["RUNNER_ID"])
+
+          gs = int(os.environ["GEN_START"]) / 1e9
+          ge = int(os.environ["GEN_END"]) / 1e9
+
+          us = int(os.environ["UPLOAD_START"]) / 1e9
+          ue = int(os.environ["UPLOAD_END"]) / 1e9
+
+          gt = ge - gs
+          ut = ue - us
+
+          report = {
+              "runner": runner,
+              "bytes": size,
+              "generation_start": gs,
+              "generation_end": ge,
+              "generation_seconds": gt,
+              "generation_mbps": size / gt / 1e6,
+              "upload_start": us,
+              "upload_end": ue,
+              "upload_seconds": ut,
+              "upload_MBps": size / ut / 1e6,
+              "upload_Mbps": size * 8 / ut / 1e6
+          }
+
+          print(json.dumps(report, indent=2))
+
+          with open(f"reports/runner-{runner}.json", "w") as f:
+              json.dump(report, f)
+          PY
+
+      - name: Save Runner Report
+        uses: actions/upload-artifact@v4
+        with:
+          name: report-${{ matrix.runner }}
+          path: reports/*.json
+          retention-days: 1
+
+  aggregate:
+    name: Aggregate Benchmark Results
+    needs: upload
+    if: ${{ always() }}
+    runs-on: namespace-profile-2x4
+    timeout-minutes: 5
+
+    steps:
+      - name: Download All Reports
+        uses: actions/download-artifact@v4
+        with:
+          pattern: report-*
+          path: reports
+          merge-multiple: true
+
+      - name: Generate Aggregate Report
+        run: |
+          python3 - <<'PY'
+          import json
+          import glob
+          import os
+          import statistics
+
+          reports = []
+
+          for path in glob.glob("reports/*.json"):
+              with open(path) as f:
+                  reports.append(json.load(f))
+
+          reports.sort(key=lambda x: x["runner"])
+
+          if not reports:
+              raise SystemExit("No successful runner reports found.")
+
+          total = sum(r["bytes"] for r in reports)
+          speeds = [r["upload_Mbps"] for r in reports]
+          times = [r["upload_seconds"] for r in reports]
+
+          upload_wall = (
+              max(r["upload_end"] for r in reports)
+              - min(r["upload_start"] for r in reports)
+          )
+
+          generation_wall = (
+              max(r["generation_end"] for r in reports)
+              - min(r["generation_start"] for r in reports)
+          )
+
+          total_wall = (
+              max(r["upload_end"] for r in reports)
+              - min(r["generation_start"] for r in reports)
+          )
+
+          combined_gbps = sum(speeds) / 1000
+          effective_gbps = total * 8 / upload_wall / 1e9
+          overall_gbps = total * 8 / total_wall / 1e9
+
+          lines = [
+              "# Namespace Artifact Benchmark",
+              "",
+              "## Individual Runner Results",
+              "",
+              "| Runner | Size GB | Gen Time s | Gen MB/s | Upload Time s | Upload MB/s | Upload Mbps |",
+              "|---:|---:|---:|---:|---:|---:|---:|"
+          ]
+
+          for r in reports:
+              lines.append(
+                  f"| {r['runner']} "
+                  f"| {r['bytes']/1e9:.2f} "
+                  f"| {r['generation_seconds']:.2f} "
+                  f"| {r['generation_mbps']:.2f} "
+                  f"| {r['upload_seconds']:.2f} "
+                  f"| {r['upload_MBps']:.2f} "
+                  f"| {r['upload_Mbps']:.2f} |"
+              )
+
+          lines += [
+              "",
+              "## Aggregate Results",
+              "",
+              "| Metric | Result |",
+              "|---|---:|",
+              "| Requested runners | 8 |",
+              f"| Successful runners | {len(reports)} |",
+              f"| Failed/missing runners | {8-len(reports)} |",
+              f"| Total uploaded | {total/1e9:.2f} GB |",
+              f"| Fastest upload | {min(times):.2f} s |",
+              f"| Slowest upload | {max(times):.2f} s |",
+              f"| Average upload time | {statistics.mean(times):.2f} s |",
+              f"| Minimum bandwidth | {min(speeds):.2f} Mbps |",
+              f"| Maximum bandwidth | {max(speeds):.2f} Mbps |",
+              f"| Average bandwidth | {statistics.mean(speeds):.2f} Mbps |",
+              f"| Median bandwidth | {statistics.median(speeds):.2f} Mbps |",
+              f"| Generation wall time | {generation_wall:.2f} s |",
+              f"| Upload wall time | {upload_wall:.2f} s |",
+              f"| Combined runner bandwidth | {combined_gbps:.3f} Gbps |",
+              f"| Effective aggregate bandwidth | {effective_gbps:.3f} Gbps |",
+              f"| Effective aggregate throughput | {effective_gbps/8:.3f} GB/s |",
+              f"| Total generation + upload time | {total_wall:.2f} s |",
+              f"| Overall effective bandwidth | {overall_gbps:.3f} Gbps |"
+          ]
+
+          output = "\n".join(lines)
+
+          print(output)
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write(output + "\n")
           PY
