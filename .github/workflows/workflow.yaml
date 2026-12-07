@@ -1,4 +1,4 @@
-name: Namespace Automatic Docker Builder Benchmark
+name: Namespace 5 Parallel Docker Builds
 
 on:
   workflow_dispatch:
@@ -8,9 +8,16 @@ permissions:
   id-token: write
 
 jobs:
-  docker-build:
+  build:
+    name: Docker Builder ${{ matrix.id }}
     runs-on: namespace-profile-2x4
-    timeout-minutes: 30
+    timeout-minutes: 15
+
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        id: [1, 2, 3, 4, 5]
 
     env:
       BUILDKIT_PROGRESS: plain
@@ -19,135 +26,265 @@ jobs:
       - name: Setup Namespace CLI
         uses: namespacelabs/nscloud-setup@v0
 
-      - name: Configure Automatic Remote Builder
+      - name: Setup Automatic Remote Builder
         uses: namespacelabs/nscloud-setup-buildx-action@v0
 
-      - name: Inspect Builder
+      - name: Print Builder Details
         run: |
+          echo "========== DOCKER VERSION =========="
           docker version
+
+          echo "========== BUILDX VERSION =========="
           docker buildx version
+
+          echo "========== AVAILABLE BUILDERS =========="
           docker buildx ls
+
+          echo "========== ACTIVE BUILDER =========="
           docker buildx inspect --bootstrap
 
-      - name: Generate Heavy Dockerfile
+          echo "========== CI RUNNER HARDWARE =========="
+          lscpu
+          free -h
+          df -h
+
+      - name: Generate Dockerfile
         run: |
           mkdir -p benchmark
-          cd benchmark
 
-          cat > Dockerfile <<'EOF'
+          cat > benchmark/Dockerfile <<'EOF'
           FROM ubuntu:24.04
 
+          ARG BUILD_ID
           ENV DEBIAN_FRONTEND=noninteractive
 
-          RUN echo "========== BUILDER HARDWARE ==========" && \
+          RUN echo "========== REMOTE BUILDER DETAILS ==========" && \
+              echo "Build ID: ${BUILD_ID}" && \
+              hostname && \
               uname -a && \
               lscpu && \
               echo "========== MEMORY ==========" && \
               free -h && \
               echo "========== STORAGE ==========" && \
               df -h && \
-              echo "========== CPU COUNT ==========" && \
+              echo "========== AVAILABLE CPU ==========" && \
               nproc && \
-              echo "========== CGROUP LIMITS ==========" && \
-              cat /sys/fs/cgroup/cpu.max 2>/dev/null || true
+              echo "========== CPU LIMIT ==========" && \
+              (cat /sys/fs/cgroup/cpu.max || true) && \
+              echo "========== MEMORY LIMIT ==========" && \
+              (cat /sys/fs/cgroup/memory.max || true)
 
           RUN apt-get update && apt-get install -y \
               build-essential \
               gcc \
               g++ \
-              clang \
-              cmake \
-              ninja-build \
               make \
-              git \
               curl \
-              wget \
               perl \
-              python3 \
-              python3-pip \
-              pkg-config \
-              zlib1g-dev \
-              libssl-dev \
-              libreadline-dev \
               ca-certificates \
+              pkg-config \
+              python3 \
+              zlib1g-dev \
+              libffi-dev \
+              libbz2-dev \
+              libreadline-dev \
+              libsqlite3-dev \
+              libssl-dev \
+              liblzma-dev \
               time \
               && rm -rf /var/lib/apt/lists/*
 
           WORKDIR /build
 
-          RUN echo "========== OPENSSL BUILD ==========" && \
-              curl -fSL \
-              https://www.openssl.org/source/openssl-3.5.0.tar.gz \
-              -o openssl.tar.gz && \
-              tar -xzf openssl.tar.gz && \
-              cd openssl-3.5.0 && \
-              ./Configure linux-x86_64 \
-              --prefix=/opt/openssl && \
-              /usr/bin/time -v make -j$(nproc) && \
-              make install_sw
+          RUN echo "========== DOWNLOAD PYTHON SOURCE ==========" && \
+              curl --retry 3 -fSL \
+              https://www.python.org/ftp/python/3.13.5/Python-3.13.5.tgz \
+              -o python.tgz && \
+              tar -xzf python.tgz
 
-          RUN echo "========== SQLITE BUILD ==========" && \
-              curl -fSL \
-              https://www.sqlite.org/2025/sqlite-autoconf-3490100.tar.gz \
-              -o sqlite.tar.gz && \
-              tar -xzf sqlite.tar.gz && \
-              cd sqlite-autoconf-3490100 && \
-              ./configure --prefix=/opt/sqlite && \
-              /usr/bin/time -v make -j$(nproc) && \
+          WORKDIR /build/Python-3.13.5
+
+          RUN echo "========== CONFIGURE PYTHON ==========" && \
+              ./configure --prefix=/opt/python
+
+          RUN echo "========== COMPILE PYTHON ==========" && \
+              /usr/bin/time -v make -j4
+
+          RUN echo "========== INSTALL PYTHON ==========" && \
               make install
 
-          RUN echo "========== BUILD VERIFICATION ==========" && \
-              /opt/openssl/bin/openssl version && \
-              /opt/sqlite/bin/sqlite3 --version && \
-              du -sh /build /opt/openssl /opt/sqlite && \
-              echo "BUILD COMPLETED SUCCESSFULLY"
+          RUN echo "========== VERIFY BUILD ==========" && \
+              /opt/python/bin/python3 --version && \
+              /opt/python/bin/python3 -c \
+              "import ssl, sqlite3, hashlib; print('All tests passed')" && \
+              du -sh /opt/python && \
+              echo "BUILD ${BUILD_ID} COMPLETED"
 
-          CMD ["/bin/bash"]
+          CMD ["/opt/python/bin/python3"]
           EOF
 
-          cat Dockerfile
+          cat benchmark/Dockerfile
 
-      - name: Build Using Namespace Remote Builder
+      - name: Build Container ${{ matrix.id }}
         shell: bash
+        env:
+          BUILD_ID: ${{ matrix.id }}
         run: |
           set -euo pipefail
 
-          START=$(date +%s)
+          START=$(date +%s%N)
+
+          echo "Starting remote build ${BUILD_ID}"
 
           docker buildx build \
             --platform linux/amd64 \
             --progress=plain \
             --no-cache \
+            --build-arg BUILD_ID="${BUILD_ID}" \
             --output=type=cacheonly \
-            -t namespace-benchmark:latest \
-            ./benchmark 2>&1 | tee build.log
+            -t "namespace-benchmark-${BUILD_ID}:latest" \
+            ./benchmark 2>&1 | tee build-${BUILD_ID}.log
 
-          END=$(date +%s)
-          ELAPSED=$((END - START))
+          END=$(date +%s%N)
 
-          echo "========================================"
-          echo "Build completed successfully"
-          echo "Duration: $ELAPSED seconds"
-          echo "========================================"
+          mkdir -p reports
 
-          {
-            echo "# Namespace Docker Builder Benchmark"
-            echo ""
-            echo "| Metric | Result |"
-            echo "|---|---|"
-            echo "| CI Runner | namespace-profile-2x4 |"
-            echo "| Builder | Automatic remote |"
-            echo "| Platform | linux/amd64 |"
-            echo "| Cache reuse | Disabled |"
-            echo "| Build duration | $ELAPSED seconds |"
-            echo "| Status | Success |"
-          } >> "$GITHUB_STEP_SUMMARY"
+          python3 - "$START" "$END" <<'PY'
+          import os
+          import sys
+          import json
 
-      - name: Save Complete Build Log
+          start = int(sys.argv[1]) / 1e9
+          end = int(sys.argv[2]) / 1e9
+          elapsed = end - start
+          build_id = int(os.environ["BUILD_ID"])
+
+          report = {
+              "id": build_id,
+              "start": start,
+              "end": end,
+              "duration": elapsed
+          }
+
+          with open(f"reports/build-{build_id}.json", "w") as f:
+              json.dump(report, f)
+
+          print(f"Build ID: {build_id}")
+          print(f"Duration: {elapsed:.2f} seconds")
+          print(f"Duration: {elapsed/60:.2f} minutes")
+          print("Status: SUCCESS")
+          PY
+
+      - name: Upload Build Report
+        uses: actions/upload-artifact@v4
+        with:
+          name: report-${{ matrix.id }}
+          path: reports/*.json
+          retention-days: 1
+
+      - name: Save Build Logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: docker-build-log
-          path: build.log
+          name: build-log-${{ matrix.id }}
+          path: build-*.log
           retention-days: 1
-          if-no-files-found: warn
+          if-no-files-found: ignore
+
+  aggregate:
+    name: Aggregate Docker Build Results
+    needs: build
+    if: always()
+    runs-on: namespace-profile-2x4
+    timeout-minutes: 5
+
+    steps:
+      - name: Download Reports
+        uses: actions/download-artifact@v4
+        with:
+          pattern: report-*
+          path: reports
+          merge-multiple: true
+
+      - name: Generate Aggregate Summary
+        run: |
+          python3 - <<'PY'
+          import json
+          import glob
+          import os
+          import statistics
+
+          reports = []
+
+          for path in glob.glob("reports/*.json"):
+              with open(path) as f:
+                  reports.append(json.load(f))
+
+          reports.sort(key=lambda r: r["id"])
+
+          if not reports:
+              raise SystemExit("No successful builds found")
+
+          durations = [r["duration"] for r in reports]
+
+          wall = (
+              max(r["end"] for r in reports)
+              - min(r["start"] for r in reports)
+          )
+
+          total = sum(durations)
+
+          events = []
+          for r in reports:
+              events.append((r["start"], 1))
+              events.append((r["end"], -1))
+
+          active = peak = 0
+
+          for _, change in sorted(events):
+              active += change
+              peak = max(peak, active)
+
+          lines = [
+              "# Namespace Parallel Docker Build Benchmark",
+              "",
+              "## Individual Builds",
+              "",
+              "| Builder | Duration (s) | Duration (min) | Status |",
+              "|---:|---:|---:|---|"
+          ]
+
+          for r in reports:
+              lines.append(
+                  f"| {r['id']} "
+                  f"| {r['duration']:.2f} "
+                  f"| {r['duration']/60:.2f} "
+                  f"| Success |"
+              )
+
+          lines += [
+              "",
+              "## Aggregate Results",
+              "",
+              "| Metric | Result |",
+              "|---|---:|",
+              "| Requested builds | 5 |",
+              f"| Successful builds | {len(reports)} |",
+              f"| Failed/missing builds | {5-len(reports)} |",
+              f"| Fastest build | {min(durations):.2f} s |",
+              f"| Slowest build | {max(durations):.2f} s |",
+              f"| Average build | {statistics.mean(durations):.2f} s |",
+              f"| Median build | {statistics.median(durations):.2f} s |",
+              f"| Combined build time | {total:.2f} s |",
+              f"| Actual build window | {wall:.2f} s |",
+              f"| Peak concurrent build commands | {peak} |",
+              f"| Effective parallelism | {total/wall:.2f}x |"
+          ]
+
+          output = "\n".join(lines)
+
+          print(output)
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write(output + "\n")
+          PY
