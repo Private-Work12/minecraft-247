@@ -1,52 +1,41 @@
-name: Namespace 1GB Artifact Test
+name: Namespace CLI Artifact Test
 
 on:
   workflow_dispatch:
 
 jobs:
-  artifact-test:
+  upload:
     runs-on: namespace-profile-default
     timeout-minutes: 10
 
     steps:
+      - name: Setup Namespace CLI
+        uses: namespacelabs/nscloud-setup@v0
+
+      - name: Check CLI
+        run: |
+          nsc version
+          nsc artifact upload --help
+
       - name: Generate 1GB Random File
         run: |
           dd if=/dev/urandom of=artifact.bin bs=10000000 count=100 status=progress
-          ls -lh artifact.bin
 
-      - name: Record Upload Start Time
-        run: echo "START_TIME=$(date +%s%N)" >> "$GITHUB_ENV"
-
-      - name: Upload to Namespace
-        uses: namespace-actions/upload-artifact@v1
-        with:
-          name: artifact-1gb
-          path: artifact.bin
-          compression-level: 0
-          retention-days: 1
-          if-no-files-found: error
-
-      - name: Report Upload Speed
+      - name: Upload Artifact Using CLI
         run: |
-          python3 - <<'PY'
-          import os, time
+          START=$(date +%s%N)
 
-          size = 1_000_000_000
-          elapsed = (time.time_ns() - int(os.environ["START_TIME"])) / 1e9
+          nsc artifact upload artifact.bin "benchmarks/artifact-${GITHUB_RUN_ID}.bin"
 
-          report = f"""
-          ## Namespace Artifact Benchmark
+          END=$(date +%s%N)
 
-          | Metric | Result |
-          |---|---:|
-          | File size | 1 GB |
-          | Upload duration | {elapsed:.2f} seconds |
-          | Upload speed | {size / elapsed / 1e6:.2f} MB/s |
-          | Upload bandwidth | {size * 8 / elapsed / 1e6:.2f} Mbps |
-          | Status | Success |
-          """
+          python3 - "$START" "$END" <<'PY'
+          import sys
 
-          print(report)
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
-              f.write(report)
+          elapsed = (int(sys.argv[2]) - int(sys.argv[1])) / 1e9
+
+          print(f"File size: 1 GB")
+          print(f"Duration: {elapsed:.2f} seconds")
+          print(f"Throughput: {1000/elapsed:.2f} MB/s")
+          print(f"Bandwidth: {8000/elapsed:.2f} Mbps")
           PY
