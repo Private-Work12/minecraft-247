@@ -5,7 +5,7 @@ on:
 
 jobs:
   upload:
-    runs-on: namespace-profile-default
+    runs-on: namespace-profile-2x4
     timeout-minutes: 10
 
     steps:
