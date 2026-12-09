@@ -1,0 +1,156 @@
+name: Namespace 125GB Cache Volume Benchmark
+
+on:
+  workflow_dispatch:
+
+jobs:
+  benchmark:
+    runs-on:
+      - nscloud-ubuntu-24.04-amd64-2x4-with-cache
+      - nscloud-cache-tag-storage-benchmark
+      - nscloud-cache-size-125gb
+
+    timeout-minutes: 15
+
+    steps:
+      - name: Inspect Hardware and Cache Volume
+        run: |
+          echo "========== CPU =========="
+          lscpu
+
+          echo "========== MEMORY =========="
+          free -h
+
+          echo "========== BLOCK DEVICES =========="
+          lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINT,ROTA,MODEL
+
+          echo "========== FILESYSTEMS =========="
+          df -hT
+
+          echo "========== CACHE VOLUME =========="
+          findmnt --mountpoint /cache
+          df -hT /cache
+
+      - name: Install FIO
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y fio
+          fio --version
+
+      - name: Benchmark Cache Volume
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mountpoint -q /cache || {
+            echo "ERROR: Cache volume not mounted"
+            exit 1
+          }
+
+          TEST_DIR=$(mktemp -d /cache/fio-benchmark.XXXXXX)
+          FILE="$TEST_DIR/benchmark.bin"
+
+          trap 'rm -rf -- "$TEST_DIR"' EXIT
+
+          mkdir -p results
+
+          benchmark() {
+            NAME=$1
+            MODE=$2
+            BS=$3
+            QD=$4
+
+            echo "========== $NAME =========="
+
+            fio \
+              --name="$NAME" \
+              --filename="$FILE" \
+              --size=10G \
+              --rw="$MODE" \
+              --bs="$BS" \
+              --iodepth="$QD" \
+              --ioengine=libaio \
+              --direct=1 \
+              --numjobs=1 \
+              --group_reporting \
+              --runtime=20 \
+              --time_based \
+              --refill_buffers=1 \
+              --end_fsync=1 \
+              --output-format=json \
+              --output="results/$NAME.json"
+
+            python3 - "results/$NAME.json" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1]) as f:
+              job = json.load(f)["jobs"][0]
+
+          for mode in ["read", "write"]:
+              d = job[mode]
+
+              if d["io_bytes"] > 0:
+                  print(f"Operation: {mode}")
+                  print(f"Speed: {d['bw_bytes']/1e6:.2f} MB/s")
+                  print(f"Speed: {d['bw_bytes']/1e9:.3f} GB/s")
+                  print(f"IOPS: {d['iops']:.2f}")
+                  print(f"Latency: {d['lat_ns']['mean']/1000:.2f} us")
+          PY
+          }
+
+          benchmark sequential-write write 1M 32
+          benchmark sequential-read read 1M 32
+          benchmark random-write-qd1 randwrite 4k 1
+          benchmark random-read-qd1 randread 4k 1
+          benchmark random-write-qd32 randwrite 4k 32
+          benchmark random-read-qd32 randread 4k 32
+
+      - name: Generate Benchmark Summary
+        run: |
+          python3 - <<'PY'
+          import json
+          import glob
+          import os
+
+          lines = [
+              "# Namespace Cache Volume Benchmark",
+              "",
+              "| Test | MB/s | GB/s | IOPS | Latency (us) |",
+              "|---|---:|---:|---:|---:|"
+          ]
+
+          for path in sorted(glob.glob("results/*.json")):
+              with open(path) as f:
+                  job = json.load(f)["jobs"][0]
+
+              for mode in ["read", "write"]:
+                  d = job[mode]
+
+                  if d["io_bytes"] == 0:
+                      continue
+
+                  lines.append(
+                      f"| {job['jobname']} "
+                      f"| {d['bw_bytes']/1e6:.2f} "
+                      f"| {d['bw_bytes']/1e9:.3f} "
+                      f"| {d['iops']:.2f} "
+                      f"| {d['lat_ns']['mean']/1000:.2f} |"
+                  )
+
+          output = "\n".join(lines)
+
+          print(output)
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write(output + "\n")
+          PY
+
+      - name: Save Benchmark Results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cache-volume-benchmark
+          path: results/
+          retention-days: 1
+          if-no-files-found: ignore
